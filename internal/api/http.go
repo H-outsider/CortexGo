@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,7 +12,9 @@ import (
 	"time"
 
 	"github.com/cortexgo/cortexgo/internal/agent"
+	"github.com/cortexgo/cortexgo/internal/apperror"
 	"github.com/cortexgo/cortexgo/internal/security"
+	tenantctx "github.com/cortexgo/cortexgo/internal/tenant"
 )
 
 type Server struct {
@@ -23,60 +26,143 @@ type Server struct {
 	Limiter       *SlidingWindowLimiter
 	APIKeys       *security.APIKeyStore
 	JWT           *security.JWTVerifier
-	Metrics       *Metrics
-	Logger        func(requestID, method, path string, status int, duration time.Duration)
+	// AuthenticationMode controls the configured authenticators. Empty and
+	// "or" mean any authenticator may succeed; "single" requires exactly one.
+	AuthenticationMode string
+	Metrics            *Metrics
+	Logger             func(requestID, method, path string, status int, duration time.Duration)
+	ErrorLogger        func(requestID, method, path string, err error)
+}
+
+type errorResponse struct {
+	Error errorBody `json:"error"`
+}
+
+type errorBody struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+var ErrAuthenticationConfig = errors.New("api: invalid authentication configuration")
+
+// ValidateAuthentication checks the configured authentication chain. The
+// default semantics are OR: any configured authenticator may authenticate a
+// request. This method can be called during application startup.
+func (s *Server) ValidateAuthentication() error {
+	if s == nil {
+		return fmt.Errorf("%w: server is nil", ErrAuthenticationConfig)
+	}
+	mode := s.AuthenticationMode
+	if mode == "" {
+		mode = "or"
+	}
+	if mode != "or" && mode != "single" {
+		return fmt.Errorf("%w: unsupported authentication mode %q", ErrAuthenticationConfig, mode)
+	}
+	if mode == "single" {
+		configured := 0
+		if s.Authenticate != nil {
+			configured++
+		}
+		if s.APIKeys != nil {
+			configured++
+		}
+		if s.JWT != nil {
+			configured++
+		}
+		if configured > 1 {
+			return fmt.Errorf("%w: single mode requires exactly one authenticator", ErrAuthenticationConfig)
+		}
+	}
+	return nil
+}
+
+func (s *Server) authenticate(r *http.Request) (security.Identity, bool, bool, bool) {
+	configured := s.Authenticate != nil || s.APIKeys != nil || s.JWT != nil
+	if !configured {
+		return security.Identity{}, false, false, false
+	}
+	identities := make([]security.Identity, 0, 3)
+	if s.Authenticate != nil {
+		if id, ok := s.Authenticate(r); ok && id.Tenant != "" {
+			identities = append(identities, id)
+		}
+	}
+	if key := r.Header.Get("X-API-Key"); key != "" && s.APIKeys != nil {
+		if id, ok := s.APIKeys.Authenticate(key); ok && id.Tenant != "" {
+			identities = append(identities, id)
+		}
+	}
+	if bearer, err := security.ParseBearer(r.Header.Get("Authorization")); err == nil && s.JWT != nil {
+		if id, err := s.JWT.Verify(bearer); err == nil && id.Tenant != "" {
+			identities = append(identities, id)
+		}
+	}
+	if len(identities) == 0 {
+		return security.Identity{}, false, true, false
+	}
+	identity := identities[0]
+	roles := append([]string(nil), identity.Roles...)
+	for _, other := range identities[1:] {
+		if other.Tenant != identity.Tenant {
+			return security.Identity{}, false, true, true
+		}
+		roles = append(roles, other.Roles...)
+	}
+	identity.Roles = roles
+	return identity, true, true, false
 }
 
 func NewServer(a *agent.Agent) *Server { return &Server{Agent: a, MaxBodyBytes: 1 << 20} }
 func (s *Server) Handler() http.Handler {
+	if err := s.ValidateAuthentication(); err != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s.writeError(w, r, apperror.Wrap(err, "configuration_error", "service configuration is invalid", http.StatusInternalServerError))
+		})
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.health)
 	mux.HandleFunc("/v1/chat/completions", s.chat)
 	mux.HandleFunc("/chat", s.chat)
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		if s.Metrics == nil {
-			writeJSON(w, 404, map[string]string{"error": "metrics disabled"})
+			s.writeError(w, r, apperror.New("not_found", "metrics disabled", http.StatusNotFound))
 			return
 		}
 		s.Metrics.Handler(w, r)
 	})
 	mux.HandleFunc("/openapi.json", openAPI)
 	base := withJSON(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recorder := &responseRecorder{ResponseWriter: w}
+		start := time.Now()
+		defer func() {
+			if s.Logger != nil {
+				s.Logger(RequestID(r.Context()), r.Method, r.URL.Path, recorder.Status(), time.Since(start))
+			}
+		}()
+		w = recorder
 		if r.URL.Path == "/healthz" {
 			mux.ServeHTTP(w, r)
 			return
 		}
 		tenant := Tenant{ID: "default"}
-		if s.Authenticate != nil {
-			id, ok := s.Authenticate(r)
-			if !ok || id.Tenant == "" {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
-				return
-			}
-			tenant = Tenant{ID: id.Tenant, Roles: id.Roles}
+		id, authenticated, authConfigured, identityConflict := s.authenticate(r)
+		if identityConflict {
+			s.writeError(w, r, apperror.New("tenant_mismatch", "authentication identities belong to different tenants", http.StatusForbidden))
+			return
 		}
-		authenticated := false
-		if s.APIKeys != nil || s.JWT != nil {
-			var id security.Identity
-			var ok bool
-			if key := r.Header.Get("X-API-Key"); key != "" && s.APIKeys != nil {
-				id, ok = s.APIKeys.Authenticate(key)
-			} else if bearer, e := security.ParseBearer(r.Header.Get("Authorization")); e == nil && s.JWT != nil {
-				id, e = s.JWT.Verify(bearer)
-				ok = e == nil
-			}
-			if !ok || id.Tenant == "" {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "valid API key or JWT is required"})
-				return
-			}
+		if authConfigured && !authenticated {
+			s.writeError(w, r, apperror.New("unauthorized", "valid API key, JWT, or custom credentials are required", http.StatusUnauthorized))
+			return
+		}
+		if authenticated {
 			tenant = Tenant{ID: id.Tenant, Roles: id.Roles}
-			authenticated = true
 		}
 		if s.ResolveTenant != nil {
 			resolved, rok := s.ResolveTenant(r)
 			if authenticated {
 				if rok && resolved.ID != tenant.ID {
-					writeJSON(w, http.StatusForbidden, map[string]string{"error": "tenant mismatch"})
+					s.writeError(w, r, apperror.New("tenant_mismatch", "tenant mismatch", http.StatusForbidden))
 					return
 				}
 			} else {
@@ -87,12 +173,12 @@ func (s *Server) Handler() http.Handler {
 				ok = rok
 			}
 			if !ok || tenant.ID == "" {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "tenant is required"})
+				s.writeError(w, r, apperror.New("tenant_required", "tenant is required", http.StatusUnauthorized))
 				return
 			}
 		}
 		if s.Authorizer != nil && !s.Authorizer.Allow(tenant, "chat") {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission denied"})
+			s.writeError(w, r, apperror.New("permission_denied", "permission denied", http.StatusForbidden))
 			return
 		}
 		if s.Limiter != nil {
@@ -101,16 +187,12 @@ func (s *Server) Handler() http.Handler {
 					retry = 0
 				}
 				w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retry.Seconds())+1))
-				writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+				s.writeError(w, r, apperror.New("rate_limited", "rate limit exceeded", http.StatusTooManyRequests))
 				return
 			}
 		}
 		r = r.WithContext(withTenant(r.Context(), tenant))
-		start := time.Now()
 		mux.ServeHTTP(w, r)
-		if s.Logger != nil {
-			s.Logger(RequestID(r.Context()), r.Method, r.URL.Path, 200, time.Since(start))
-		}
 	}))
 	base = requestMiddleware(base)
 	base = corsMiddleware(base)
@@ -132,7 +214,7 @@ func withJSON(next http.Handler) http.Handler {
 }
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		s.writeError(w, r, apperror.New("method_not_allowed", "method not allowed", http.StatusMethodNotAllowed))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -151,11 +233,11 @@ type chatRequest struct {
 
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		s.writeError(w, r, apperror.New("method_not_allowed", "method not allowed", http.StatusMethodNotAllowed))
 		return
 	}
 	if s.Agent == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent is not configured"})
+		s.writeError(w, r, apperror.New("service_unavailable", "agent is not configured", http.StatusServiceUnavailable))
 		return
 	}
 	limit := s.MaxBodyBytes
@@ -167,16 +249,20 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	var req chatRequest
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(&req); err != nil {
-		status := http.StatusBadRequest
-		if err == io.EOF {
-			status = http.StatusBadRequest
+		var maxBytesErr *http.MaxBytesError
+		switch {
+		case errors.As(err, &maxBytesErr):
+			s.writeError(w, r, apperror.Wrap(err, "request_too_large", "request body is too large", http.StatusRequestEntityTooLarge))
+		case errors.Is(err, io.EOF):
+			s.writeError(w, r, apperror.Wrap(err, "invalid_request", "request body is required", http.StatusBadRequest))
+		default:
+			s.writeError(w, r, apperror.Wrap(err, "invalid_request", "invalid JSON request body", http.StatusBadRequest))
 		}
-		writeJSON(w, status, map[string]string{"error": "invalid JSON: " + err.Error()})
 		return
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request must contain exactly one JSON object"})
+		s.writeError(w, r, apperror.Wrap(err, "invalid_request", "request must contain exactly one JSON object", http.StatusBadRequest))
 		return
 	}
 	req.Input = security.SanitizePrompt(req.Input)
@@ -190,14 +276,14 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Input = security.SanitizePrompt(req.Input)
 	if strings.TrimSpace(req.Input) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "input or a user message is required"})
+		s.writeError(w, r, apperror.New("invalid_request", "input or a user message is required", http.StatusBadRequest))
 		return
 	}
 	if req.SessionID == "" {
 		req.SessionID = "default"
 	}
-	if tenant, ok := TenantFromContext(r.Context()); ok && tenant.ID != "default" {
-		req.SessionID = tenant.ID + ":" + req.SessionID
+	if tenant, ok := TenantFromContext(r.Context()); ok {
+		r = r.WithContext(tenantctx.WithID(r.Context(), tenant.ID))
 	}
 	if req.Stream {
 		s.stream(w, r, req)
@@ -205,7 +291,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.Agent.ChatWithResult(r.Context(), req.SessionID, req.Input)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		s.writeError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, completionResponse(req.Model, result, req.Input))
@@ -222,26 +308,67 @@ func completionResponse(model string, result agent.ChatResult, input string) map
 func (s *Server) stream(w http.ResponseWriter, r *http.Request, req chatRequest) {
 	fl, ok := w.(http.Flusher)
 	if !ok {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+		s.writeError(w, r, apperror.New("streaming_unsupported", "streaming unsupported", http.StatusInternalServerError))
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	enc := func(v any) { b, _ := json.Marshal(v); fmt.Fprintf(w, "data: %s\n\n", b); fl.Flush() }
+	enc := func(v any) error {
+		if err := r.Context().Err(); err != nil {
+			return err
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+			return err
+		}
+		fl.Flush()
+		return r.Context().Err()
+	}
 	_, err := s.Agent.ChatStreamWithResult(r.Context(), req.SessionID, req.Input, func(delta string) error {
-		enc(map[string]any{"choices": []any{map[string]any{"delta": map[string]string{"content": delta}, "index": 0}}})
-		return nil
+		return enc(map[string]any{"choices": []any{map[string]any{"delta": map[string]string{"content": delta}, "index": 0}}})
 	})
 	if err != nil {
-		enc(map[string]string{"error": err.Error()})
+		if r.Context().Err() == nil {
+			public := apperror.From(err)
+			s.logInternalError(r, err, public.Status)
+			_ = enc(errorResponse{Error: errorBody{Code: public.Code, Message: public.Message}})
+		}
+		return
 	}
-	fmt.Fprint(w, "data: [DONE]\n\n")
+	if _, err := fmt.Fprint(w, "data: [DONE]\n\n"); err != nil {
+		return
+	}
 	fl.Flush()
 }
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	public := apperror.From(err)
+	if public == nil {
+		public = apperror.New("internal_error", "internal server error", http.StatusInternalServerError)
+	}
+	s.logInternalError(r, err, public.Status)
+	writeJSON(w, public.Status, errorResponse{Error: errorBody{Code: public.Code, Message: public.Message}})
+}
+
+func (s *Server) logInternalError(r *http.Request, err error, status int) {
+	if s.ErrorLogger == nil || err == nil || status < http.StatusInternalServerError {
+		return
+	}
+	requestID, method, path := "", "", ""
+	if r != nil {
+		requestID = RequestID(r.Context())
+		method = r.Method
+		path = r.URL.Path
+	}
+	s.ErrorLogger(requestID, method, path, err)
 }
 
 // Serve starts the server and returns when ctx is cancelled or the server fails.

@@ -6,6 +6,8 @@ import (
 	"math"
 	"sort"
 	"sync"
+
+	"github.com/cortexgo/cortexgo/internal/tenant"
 )
 
 // EmbeddingModel converts text into vectors. Implementations can wrap any model provider.
@@ -61,6 +63,7 @@ func (i *InMemoryVectorIndex) Upsert(ctx context.Context, chunks []Chunk, vector
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	for n, chunk := range chunks {
+		chunk = scopeChunk(ctx, chunk)
 		i.entries[chunk.ID] = vectorEntry{chunk: cloneChunk(chunk), vector: append([]float64(nil), vectors[n]...)}
 	}
 	return nil
@@ -83,6 +86,9 @@ func (i *InMemoryVectorIndex) SearchVectorWithFilter(ctx context.Context, vector
 	i.mu.RLock()
 	results := make([]VectorResult, 0, len(i.entries))
 	for _, entry := range i.entries {
+		if entry.chunk.TenantID != tenant.ID(ctx) {
+			continue
+		}
 		if !matchesMetadata(entry.chunk.Metadata, filter) {
 			continue
 		}
@@ -111,7 +117,7 @@ func (i *InMemoryVectorIndex) RemoveDocument(ctx context.Context, documentID str
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	for id, entry := range i.entries {
-		if entry.chunk.DocumentID == documentID {
+		if entry.chunk.DocumentID == tenant.ScopeID(ctx, documentID) {
 			delete(i.entries, id)
 		}
 	}

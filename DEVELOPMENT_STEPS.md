@@ -301,7 +301,7 @@ go run ./cmd/cortexgo \
 - 数据生命周期、隐私、可控遗忘和租户隔离。
 - 记忆召回与知识召回的合并排序。
 
-当前已实现 `FileStore`，支持 JSON 会话持久化、重启恢复、按 session 删除和原子写入；另有 `FactStore`/`InMemoryFactStore` 管理用户级长期事实并支持按 key 遗忘，`FileFactStore` 提供 JSON 持久化与重启恢复。事实存储支持隐私策略（敏感事实开关、值长度上限、默认 TTL、过期清理）和按用户全部遗忘；`memory.Store` 接口保持不变。文件事实存储目前未实现静态加密和跨进程锁。
+当前已实现 `FileStore`，支持 JSON 会话持久化、重启恢复、按 session 删除、原子写入和 fsync；跨进程写入通过 sidecar advisory lock 串行化，每次写入前重新加载磁盘快照。`InMemory`、`FileStore` 和 `GORMStore` 都实现可选的 `VersionedStore`/CAS 接口，Agent 会基于快照版本提交整轮消息，过期写入返回 `ErrVersionConflict`，避免静默覆盖；`GORMStore` 通过数据库事务和 `SELECT ... FOR UPDATE` 支持 PostgreSQL 等生产存储。另有 `FactStore`/`InMemoryFactStore` 管理用户级长期事实并支持按 key 遗忘，`FileFactStore` 提供 JSON 持久化与重启恢复。事实存储支持隐私策略（敏感事实开关、值长度上限、默认 TTL、过期清理）和按用户全部遗忘；`memory.Store` 基础接口保持不变。文件事实存储目前未实现静态加密和跨进程锁。
 
 `Compact` 已通过 `WithContextMessageLimit`、`WithContextTokenBudget` 和 `WithConversationSummarizer` 接入 Agent 主循环：超限时摘要旧消息、保留最近消息，并在支持 `ReplaceStore` 的 Memory Store 中写回压缩结果；已有摘要不会在每轮重复生成。Token 预算使用模型无关的近似估算，预算过小时优先保留摘要和最新消息。
 
@@ -340,8 +340,8 @@ go run ./cmd/cortexgo \
 - Knowledge 已补充 OCR 运行时检测、文档版本哈希、异步增量导入/进度查询和 BM25 风格词频饱和；表格/图片/脚注的完整版面语义与生产级重排模型仍需专用解析器和模型适配。
 - `internal/core` 定义统一 `Task`、`Run`、`Event`、`Tool` 和 `EventSink` 契约，作为后台任务、Agent 执行和事件观测的公共边界。
 - Agent 已将既有“思考/行动/观察”工具循环暴露为 ReAct 事件流，支持通过 `WithEventSink` 接入实时 UI、审计或消息队列。
-- `internal/tasks` 已提供异步队列、worker 并发、任务状态和基础五字段 Cron 调度；生产环境仍需持久化队列、分布式锁和 misfire/重试策略。
-- `tasks.GORMStore` 已提供 PostgreSQL/GORM 持久化任务模型、迁移、lease 领取和状态更新；payload 编解码、连接池和清理策略由业务层配置。
+- `internal/tasks` 已提供异步队列、worker 并发、任务状态、指数退避重试和死信状态，以及基础五字段 Cron 调度；生产环境仍需持久化队列、分布式锁和 misfire 策略。任务可通过 `Retryable`/`Permanent` 标记错误，默认未知错误不重试。
+- `tasks.GORMStore` 已提供 PostgreSQL/GORM 持久化任务模型、迁移、lease 领取、重试和状态更新；`Claim` 对 PostgreSQL 使用 `FOR UPDATE SKIP LOCKED`，其他数据库使用候选重试加条件更新，过期 `running` 任务可重新领取；`Complete` 校验 worker 与有效 lease，临时错误进入 `Retrying` 并按 `RetryPolicy` 指数退避，永久错误或超过最大次数进入 `DeadLetter`。payload 编解码、连接池和清理策略由业务层配置。
 - 新增 `MilvusVectorStore`，通过最小 `MilvusClient` 接口桥接官方 Milvus SDK，避免核心包绑定 SDK 版本。
 - Provider 增加 GLM、DeepSeek、Qwen、Groq 端点预设和统一工厂，模型协议仍由 OpenAI-compatible 适配层统一处理。
 - `internal/observability` 统一模型遥测与执行事件，新增 Langfuse ingestion sink 和多后端 fan-out。
@@ -364,7 +364,7 @@ go run ./cmd/cortexgo \
 
 ## 每次开发的标准流程
 
-安全层已提供 API Key/JWT、RBAC、租户隔离包装器、SSRF/上传校验和审计脱敏；生产环境仍需接入统一身份服务、密钥托管和策略中心。
+安全层已提供 API Key/JWT、RBAC、租户隔离包装器、SSRF/上传校验和审计脱敏；HTTP/SSE 通过 `internal/apperror` 统一输出稳定错误码与简短消息，Provider、工具和任务的内部 cause 只进入 `ErrorLogger`/审计；生产环境仍需接入统一身份服务、密钥托管和策略中心。
 
 1. 阅读 `README.md` 与本文件，确认当前阶段和边界。
 2. 检查工作区：

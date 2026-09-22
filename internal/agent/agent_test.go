@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -64,6 +65,30 @@ func TestChatStreamPersistsConversation(t *testing.T) {
 	}
 	if len(history) != 2 || history[1].Content != result.Content {
 		t.Fatalf("unexpected history: %#v", history)
+	}
+}
+
+func TestSystemPromptIsSentButNotPersisted(t *testing.T) {
+	store := memory.NewInMemory()
+	model := &captureModel{result: provider.ChatResult{Content: "ok", Model: "capture", FinishReason: "stop"}}
+	a := New(model, store, WithSystemPrompt("请用简洁中文回答"))
+
+	result, err := a.ChatWithResult(context.Background(), "prompt", "介绍一下你自己")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Content != "ok" {
+		t.Fatalf("result = %#v", result)
+	}
+	if len(model.messages) != 2 || model.messages[0].Role != "system" || model.messages[0].Content != "请用简洁中文回答" || model.messages[1].Role != "user" {
+		t.Fatalf("model messages = %#v", model.messages)
+	}
+	history, err := store.List(context.Background(), "prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 2 || history[0].Role != "user" || history[1].Role != "assistant" {
+		t.Fatalf("persisted history = %#v", history)
 	}
 }
 
@@ -209,6 +234,38 @@ func TestToolAuthorizationAndAudit(t *testing.T) {
 	}
 }
 
+func TestToolFailureIsSanitizedForModelAndDetailedInAudit(t *testing.T) {
+	secret := "Authorization: Bearer secret-token /private/config"
+	registry := tool.NewRegistry()
+	if err := registry.Register(tool.Definition{
+		Name: "lookup_user", Description: "Look up a user", InputSchema: json.RawMessage(`{"type":"object"}`),
+		Handler: func(context.Context, json.RawMessage) (json.RawMessage, error) {
+			return nil, errors.New(secret)
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []ToolAuditEvent
+	model := &scriptedToolModel{}
+	a := New(model, memory.NewInMemory(), WithTools(registry),
+		WithToolAuditLogger(func(_ context.Context, event ToolAuditEvent) { events = append(events, event) }),
+	)
+	if _, err := a.Chat(context.Background(), "tool-failure", "查用户"); err != nil {
+		t.Fatal(err)
+	}
+	if len(model.capturedMessages) != 2 || len(model.capturedMessages[1]) != 3 {
+		t.Fatalf("captured messages = %#v", model.capturedMessages)
+	}
+	toolOutput := model.capturedMessages[1][2].Content
+	if toolOutput != `{"error":"tool execution failed"}` || strings.Contains(toolOutput, secret) {
+		t.Fatalf("sanitized tool output = %q", toolOutput)
+	}
+	if len(events) != 1 || !strings.Contains(events[0].Error, secret) {
+		t.Fatalf("audit events = %#v", events)
+	}
+}
+
 func TestAgentAutomaticallyCompactsHistory(t *testing.T) {
 	store := memory.NewInMemory()
 	if err := store.Append(context.Background(), "compact", provider.Message{Role: "user", Content: "old"}, provider.Message{Role: "assistant", Content: "reply"}); err != nil {
@@ -257,6 +314,16 @@ type scriptedToolModel struct {
 	calls             int
 	capturedMessages  [][]provider.Message
 	capturedToolSpecs [][]provider.Tool
+}
+
+type captureModel struct {
+	messages []provider.Message
+	result   provider.ChatResult
+}
+
+func (m *captureModel) Chat(_ context.Context, messages []provider.Message) (provider.ChatResult, error) {
+	m.messages = append([]provider.Message(nil), messages...)
+	return m.result, nil
 }
 
 func (m *scriptedToolModel) Chat(_ context.Context, messages []provider.Message) (provider.ChatResult, error) {

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -87,24 +88,72 @@ type OpenAICompatible struct {
 	MaxRetries     int
 	RequestTimeout time.Duration
 	RetryBackoff   time.Duration
-	Logger         *log.Logger
+	// MaxResponseBytes limits buffered non-stream responses and error bodies.
+	// Values <= 0 use the default 8 MiB limit.
+	MaxResponseBytes int64
+	Logger           *log.Logger
 }
+
+const defaultMaxResponseBytes int64 = 8 << 20
+
+var ErrResponseTooLarge = errors.New("provider: response body exceeds limit")
 
 // Error adds stable operation/status context while preserving the underlying error.
 type Error struct {
-	Op     string
-	Status int
-	Err    error
+	Op         string
+	Status     int
+	Kind       ErrorKind
+	Attempts   int
+	RetryAfter time.Duration
+	Err        error
 }
 
+type ErrorKind string
+
+const (
+	ErrorNetwork   ErrorKind = "network"
+	ErrorTimeout   ErrorKind = "timeout"
+	ErrorCanceled  ErrorKind = "canceled"
+	ErrorRateLimit ErrorKind = "rate_limit"
+	ErrorServer    ErrorKind = "server"
+	ErrorClient    ErrorKind = "client"
+	ErrorResponse  ErrorKind = "response"
+)
+
 func (e *Error) Error() string {
-	if e.Status != 0 {
-		return fmt.Sprintf("provider: %s (http %d): %v", e.Op, e.Status, e.Err)
+	detail := ""
+	if e.Attempts > 0 {
+		detail = fmt.Sprintf(", attempts=%d", e.Attempts)
 	}
-	return fmt.Sprintf("provider: %s: %v", e.Op, e.Err)
+	if e.Status != 0 {
+		return fmt.Sprintf("provider: %s (http %d%s): %v", e.Op, e.Status, detail, e.Err)
+	}
+	return fmt.Sprintf("provider: %s%s: %v", e.Op, detail, e.Err)
 }
 
 func (e *Error) Unwrap() error { return e.Err }
+
+// PublicError returns a stable, client-safe description without the upstream
+// response body, URL, credentials or retry diagnostics.
+func (e *Error) PublicError() (string, string, int) {
+	if e == nil {
+		return "provider_error", "model provider request failed", http.StatusBadGateway
+	}
+	switch e.Kind {
+	case ErrorRateLimit:
+		return "rate_limited", "model provider rate limit exceeded", http.StatusTooManyRequests
+	case ErrorTimeout:
+		return "provider_timeout", "model provider request timed out", http.StatusGatewayTimeout
+	case ErrorCanceled:
+		return "request_canceled", "request was canceled", http.StatusRequestTimeout
+	case ErrorClient:
+		return "provider_rejected", "model provider rejected the request", http.StatusBadGateway
+	case ErrorResponse:
+		return "provider_invalid_response", "model provider returned an invalid response", http.StatusBadGateway
+	default:
+		return "provider_unavailable", "model provider is unavailable", http.StatusServiceUnavailable
+	}
+}
 
 func (p OpenAICompatible) logf(format string, args ...any) {
 	if p.Logger != nil {
@@ -169,24 +218,28 @@ func (p OpenAICompatible) ChatWithOptions(ctx context.Context, messages []Messag
 
 	for attempt := 0; ; attempt++ {
 		p.logf("chat request attempt=%d model=%s", attempt+1, p.Model)
-		result, retry, err := p.doChat(requestCtx, client, url, body)
+		result, retry, retryAfter, err := p.doChat(requestCtx, client, url, body)
 		if err == nil {
 			return result, nil
 		}
 		if !retry || attempt >= retries {
-			return ChatResult{}, err
+			return ChatResult{}, withAttempt(err, attempt+1)
 		}
 		p.logf("chat request failed; retrying attempt=%d error=%v", attempt+1, err)
-		if waitErr := waitForRetry(requestCtx, retryDelay(p.RetryBackoff, attempt)); waitErr != nil {
-			return ChatResult{}, waitErr
+		delay := retryDelay(p.RetryBackoff, attempt)
+		if retryAfter > 0 {
+			delay = retryAfter
+		}
+		if waitErr := waitForRetry(requestCtx, delay); waitErr != nil {
+			return ChatResult{}, classifiedError("chat retry", waitErr, attempt+1)
 		}
 	}
 }
 
-func (p OpenAICompatible) doChat(ctx context.Context, client *http.Client, url string, body []byte) (ChatResult, bool, error) {
+func (p OpenAICompatible) doChat(ctx context.Context, client *http.Client, url string, body []byte) (ChatResult, bool, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return ChatResult{}, false, err
+		return ChatResult{}, false, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if p.APIKey != "" {
@@ -195,29 +248,30 @@ func (p OpenAICompatible) doChat(ctx context.Context, client *http.Client, url s
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return ChatResult{}, true, err
+		return ChatResult{}, contextRetryable(ctx, err), 0, classifiedError("chat request", err, 0)
 	}
-	data, readErr := io.ReadAll(resp.Body)
+	data, readErr := readResponseBody(resp.Body, p.responseLimit())
 	resp.Body.Close()
 	if readErr != nil {
-		return ChatResult{}, true, readErr
+		return ChatResult{}, false, 0, &Error{Op: "read chat response", Kind: ErrorResponse, Err: readErr}
 	}
 	if retryableStatus(resp.StatusCode) {
-		return ChatResult{}, true, &Error{Op: "chat", Status: resp.StatusCode, Err: fmt.Errorf("%s", strings.TrimSpace(string(data)))}
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		return ChatResult{}, true, retryAfter, httpStatusError("chat", resp.StatusCode, data, retryAfter)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ChatResult{}, false, &Error{Op: "chat", Status: resp.StatusCode, Err: fmt.Errorf("%s", strings.TrimSpace(string(data)))}
+		return ChatResult{}, false, 0, httpStatusError("chat", resp.StatusCode, data, 0)
 	}
 
 	var result chatResponse
 	if err := json.Unmarshal(data, &result); err != nil {
-		return ChatResult{}, false, fmt.Errorf("provider: decode response: %w", err)
+		return ChatResult{}, false, 0, &Error{Op: "decode chat response", Kind: ErrorResponse, Err: err}
 	}
 	if result.Error != nil {
-		return ChatResult{}, false, fmt.Errorf("provider: %s", result.Error.Message)
+		return ChatResult{}, false, 0, &Error{Op: "chat", Kind: ErrorResponse, Err: errors.New(result.Error.Message)}
 	}
 	if len(result.Choices) == 0 {
-		return ChatResult{}, false, fmt.Errorf("provider: response has no choices")
+		return ChatResult{}, false, 0, &Error{Op: "chat", Kind: ErrorResponse, Err: errors.New("response has no choices")}
 	}
 
 	message := result.Choices[0].Message
@@ -230,7 +284,7 @@ func (p OpenAICompatible) doChat(ctx context.Context, client *http.Client, url s
 	if result.Usage != nil {
 		chatResult.Usage = *result.Usage
 	}
-	return chatResult, false, nil
+	return chatResult, false, 0, nil
 }
 
 func chatTools(options []ChatOptions) []chatTool {
@@ -252,6 +306,62 @@ func retryableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status >= 500
 }
 
+func httpStatusError(op string, status int, data []byte, retryAfter time.Duration) *Error {
+	kind := ErrorClient
+	if status == http.StatusTooManyRequests {
+		kind = ErrorRateLimit
+	} else if status >= 500 {
+		kind = ErrorServer
+	}
+	detail := strings.TrimSpace(string(data))
+	if detail == "" {
+		detail = http.StatusText(status)
+	}
+	return &Error{Op: op, Status: status, Kind: kind, RetryAfter: retryAfter, Err: errors.New(detail)}
+}
+
+func classifiedError(op string, err error, attempts int) *Error {
+	kind := ErrorNetwork
+	if errors.Is(err, context.DeadlineExceeded) {
+		kind = ErrorTimeout
+	} else if errors.Is(err, context.Canceled) {
+		kind = ErrorCanceled
+	}
+	return &Error{Op: op, Kind: kind, Attempts: attempts, Err: err}
+}
+
+func contextRetryable(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+func withAttempt(err error, attempts int) error {
+	var providerErr *Error
+	if errors.As(err, &providerErr) {
+		copy := *providerErr
+		copy.Attempts = attempts
+		return &copy
+	}
+	return classifiedError("request", err, attempts)
+}
+
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := time.ParseDuration(value + "s"); err == nil {
+		if seconds > 0 {
+			return seconds
+		}
+		return 0
+	}
+	when, err := http.ParseTime(value)
+	if err != nil || !when.After(now) {
+		return 0
+	}
+	return when.Sub(now)
+}
+
 func nonNegative(value int) int {
 	if value < 0 {
 		return 0
@@ -264,6 +374,24 @@ func (p OpenAICompatible) timeout(fallback time.Duration) time.Duration {
 		return p.RequestTimeout
 	}
 	return fallback
+}
+
+func (p OpenAICompatible) responseLimit() int64 {
+	if p.MaxResponseBytes > 0 {
+		return p.MaxResponseBytes
+	}
+	return defaultMaxResponseBytes
+}
+
+func readResponseBody(body io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: maximum is %d bytes", ErrResponseTooLarge, limit)
+	}
+	return data, nil
 }
 
 func retryDelay(base time.Duration, attempt int) time.Duration {
@@ -345,24 +473,32 @@ func (p OpenAICompatible) ChatStreamWithOptions(ctx context.Context, messages []
 		var doErr error
 		resp, doErr = client.Do(req)
 		if doErr != nil {
-			if attempt >= retries {
-				return ChatResult{}, doErr
+			if !contextRetryable(requestCtx, doErr) || attempt >= retries {
+				return ChatResult{}, classifiedError("stream request", doErr, attempt+1)
 			}
 			p.logf("stream request failed; retrying attempt=%d error=%v", attempt+1, doErr)
 			if waitErr := waitForRetry(requestCtx, retryDelay(p.RetryBackoff, attempt)); waitErr != nil {
-				return ChatResult{}, waitErr
+				return ChatResult{}, classifiedError("stream retry", waitErr, attempt+1)
 			}
 			continue
 		}
 
 		if retryableStatus(resp.StatusCode) {
-			data, _ := io.ReadAll(resp.Body)
+			data, readErr := readResponseBody(resp.Body, p.responseLimit())
 			resp.Body.Close()
-			if attempt >= retries {
-				return ChatResult{}, &Error{Op: "stream", Status: resp.StatusCode, Err: fmt.Errorf("%s", strings.TrimSpace(string(data)))}
+			if readErr != nil {
+				return ChatResult{}, withAttempt(&Error{Op: "read stream error response", Kind: ErrorResponse, Err: readErr}, attempt+1)
 			}
-			if waitErr := waitForRetry(requestCtx, retryDelay(p.RetryBackoff, attempt)); waitErr != nil {
-				return ChatResult{}, waitErr
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			if attempt >= retries {
+				return ChatResult{}, withAttempt(httpStatusError("stream", resp.StatusCode, data, retryAfter), attempt+1)
+			}
+			delay := retryDelay(p.RetryBackoff, attempt)
+			if retryAfter > 0 {
+				delay = retryAfter
+			}
+			if waitErr := waitForRetry(requestCtx, delay); waitErr != nil {
+				return ChatResult{}, classifiedError("stream retry", waitErr, attempt+1)
 			}
 			continue
 		}
@@ -371,8 +507,11 @@ func (p OpenAICompatible) ChatStreamWithOptions(ctx context.Context, messages []
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(resp.Body)
-		return ChatResult{}, &Error{Op: "stream", Status: resp.StatusCode, Err: fmt.Errorf("%s", strings.TrimSpace(string(data)))}
+		data, readErr := readResponseBody(resp.Body, p.responseLimit())
+		if readErr != nil {
+			return ChatResult{}, withAttempt(&Error{Op: "read stream error response", Kind: ErrorResponse, Err: readErr}, 1)
+		}
+		return ChatResult{}, withAttempt(httpStatusError("stream", resp.StatusCode, data, 0), 1)
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -401,7 +540,7 @@ func (p OpenAICompatible) ChatStreamWithOptions(ctx context.Context, messages []
 			Usage *Usage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			return ChatResult{}, fmt.Errorf("provider: decode stream event: %w", err)
+			return ChatResult{}, &Error{Op: "decode stream event", Kind: ErrorResponse, Attempts: 1, Err: err}
 		}
 		if event.Model != "" {
 			result.Model = event.Model
@@ -419,7 +558,7 @@ func (p OpenAICompatible) ChatStreamWithOptions(ctx context.Context, messages []
 		if choice.Delta.Content != "" {
 			result.Content += choice.Delta.Content
 			if err := onDelta(choice.Delta.Content); err != nil {
-				return ChatResult{}, err
+				return ChatResult{}, classifiedError("stream callback", err, 1)
 			}
 		}
 		for _, call := range choice.Delta.ToolCalls {
@@ -432,7 +571,10 @@ func (p OpenAICompatible) ChatStreamWithOptions(ctx context.Context, messages []
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return ChatResult{}, err
+		if requestCtx.Err() != nil {
+			return ChatResult{}, classifiedError("read stream", requestCtx.Err(), 1)
+		}
+		return ChatResult{}, &Error{Op: "read stream", Kind: ErrorResponse, Attempts: 1, Err: err}
 	}
 	result.ToolCalls = orderedToolCalls(toolCalls)
 	return result, nil

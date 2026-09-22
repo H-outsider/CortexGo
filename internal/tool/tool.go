@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -23,6 +24,23 @@ type Definition struct {
 type Registry struct {
 	mu    sync.RWMutex
 	tools map[string]Definition
+}
+
+// Error represents a tool failure with a client-safe message and the original
+// cause retained for logs and audit records.
+type Error struct {
+	Tool string
+	Err  error
+}
+
+func (e *Error) Error() string {
+	return "tool execution failed"
+}
+
+func (e *Error) Unwrap() error { return e.Err }
+
+func (e *Error) PublicError() (string, string, int) {
+	return "tool_error", "tool execution failed", 500
 }
 
 func NewRegistry() *Registry {
@@ -69,10 +87,10 @@ func (r *Registry) Definitions() []Definition {
 func (r *Registry) Invoke(ctx context.Context, name string, input json.RawMessage) (json.RawMessage, error) {
 	def, ok := r.Get(name)
 	if !ok {
-		return nil, fmt.Errorf("tool %q is not registered", name)
+		return nil, toolError(name, fmt.Errorf("tool %q is not registered", name))
 	}
 	if err := def.ValidateInput(input); err != nil {
-		return nil, fmt.Errorf("validate input for tool %q: %w", name, err)
+		return nil, toolError(name, fmt.Errorf("validate input: %w", err))
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -80,15 +98,26 @@ func (r *Registry) Invoke(ctx context.Context, name string, input json.RawMessag
 
 	output, err := safeInvoke(ctx, def.Handler, normalizeInput(input))
 	if err != nil {
-		return nil, fmt.Errorf("invoke tool %q: %w", name, err)
+		return nil, toolError(name, err)
 	}
 	if len(output) == 0 {
 		output = json.RawMessage("null")
 	}
 	if !json.Valid(output) {
-		return nil, fmt.Errorf("tool %q returned invalid JSON", name)
+		return nil, toolError(name, fmt.Errorf("tool %q returned invalid JSON", name))
 	}
 	return output, nil
+}
+
+func toolError(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *Error
+	if errors.As(err, &existing) {
+		return err
+	}
+	return &Error{Tool: name, Err: err}
 }
 
 func safeInvoke(ctx context.Context, handler func(context.Context, json.RawMessage) (json.RawMessage, error), input json.RawMessage) (output json.RawMessage, err error) {

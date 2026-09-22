@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cortexgo/cortexgo/internal/agent"
+	"github.com/cortexgo/cortexgo/internal/dotenv"
 	"github.com/cortexgo/cortexgo/internal/knowledge"
 	"github.com/cortexgo/cortexgo/internal/memory"
 	"github.com/cortexgo/cortexgo/internal/provider"
@@ -20,8 +21,11 @@ import (
 
 func main() {
 	ctx := context.Background()
+	if err := dotenv.Load(); err != nil {
+		log.Fatal(err)
+	}
 	flags := flag.NewFlagSet("cortexgo", flag.ContinueOnError)
-	providerName := flags.String("provider", envDefault("CORTEXGO_PROVIDER", "echo"), "model provider: echo or openai")
+	providerName := flags.String("provider", envDefault("CORTEXGO_PROVIDER", "echo"), "model provider: echo, openai, or deepseek")
 	baseURL := flags.String("base-url", os.Getenv("CORTEXGO_BASE_URL"), "OpenAI-compatible API base URL")
 	modelName := flags.String("model", envDefault("CORTEXGO_MODEL", ""), "model name")
 	sessionID := flags.String("session", envDefault("CORTEXGO_SESSION_ID", "default"), "session ID")
@@ -160,6 +164,16 @@ func newModel(name string, openAI provider.OpenAICompatible) (provider.ChatModel
 			return nil, fmt.Errorf("openai provider requires CORTEXGO_BASE_URL and CORTEXGO_MODEL")
 		}
 		return openAI, nil
+	case "deepseek":
+		if openAI.APIKey == "" {
+			return nil, fmt.Errorf("deepseek provider requires CORTEXGO_API_KEY")
+		}
+		compatible := provider.NewDeepSeek(openAI.APIKey, openAI.Model)
+		compatible.MaxRetries = openAI.MaxRetries
+		compatible.RetryBackoff = openAI.RetryBackoff
+		compatible.RequestTimeout = openAI.RequestTimeout
+		compatible.Logger = openAI.Logger
+		return compatible, nil
 	default:
 		return nil, fmt.Errorf("unsupported provider: %s", name)
 	}

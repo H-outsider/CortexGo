@@ -1,0 +1,299 @@
+// Package feishu connects CortexGo agents to Feishu application bots.
+package feishu
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"regexp"
+	"strings"
+	"sync"
+
+	"github.com/cortexgo/cortexgo/internal/agent"
+	"github.com/cortexgo/cortexgo/internal/tenant"
+)
+
+const unsupportedMessage = "目前只支持文本消息，请发送文字。"
+const emptyTextMessage = "我在，请直接告诉我想让我帮你做什么。"
+const emptyAgentReplyMessage = "我刚才没有生成出有效回复，请换个说法再试一次。"
+const defaultBotName = "小龙虾工作助手"
+
+var atTagPattern = regexp.MustCompile(`(?s)<at\b[^>]*>(.*?)</at>`)
+
+// ChatAgent is the part of agent.Agent used by the Feishu adapter.
+type ChatAgent interface {
+	ChatWithResult(context.Context, string, string) (agent.ChatResult, error)
+}
+
+// Sender hides the Feishu SDK behind the two operations used by Bot.
+type Sender interface {
+	SendText(context.Context, string, string) error
+	ReplyText(context.Context, string, string) error
+}
+
+// Message contains the small, transport-neutral subset of a Feishu message event.
+type Message struct {
+	ID       string
+	ChatID   string
+	ChatType string
+	Type     string
+	Content  string
+	Mentions []Mention
+
+	SenderID   string
+	SenderName string
+}
+
+// Mention describes one Feishu mention embedded in a text message.
+type Mention struct {
+	Key  string
+	Name string
+	Type string
+	ID   string
+}
+
+// Bot turns Feishu message events into CortexGo conversations.
+type Bot struct {
+	Agent  ChatAgent
+	Sender Sender
+	// TenantID identifies the Feishu application tenant. It defaults to
+	// "feishu" when unset so its sessions cannot collide with API sessions.
+	TenantID string
+	History  *GroupHistory
+	// HistorySource hydrates History when the bot has just started and has no
+	// in-memory messages for a group yet.
+	HistorySource GroupHistorySource
+	seenMu        sync.Mutex
+	seenMessages  map[string]struct{}
+}
+
+// Handle processes one Feishu message event and sends its response.
+func (b *Bot) Handle(ctx context.Context, message Message) error {
+	ctx = tenant.WithID(ctx, b.TenantIDOrDefault())
+	if b.Agent == nil || b.Sender == nil {
+		return errors.New("feishu: bot is not configured")
+	}
+	if message.ID == "" || message.ChatID == "" {
+		return errors.New("feishu: message ID and chat ID are required")
+	}
+	if !b.claimMessage(message.ID) {
+		// Feishu may redeliver an event while the first model request is still
+		// running. A message must produce at most one response.
+		return nil
+	}
+	private := strings.EqualFold(strings.TrimSpace(message.ChatType), "p2p")
+
+	if message.Type != "text" {
+		if !private {
+			return nil
+		}
+		return b.Sender.SendText(ctx, message.ChatID, unsupportedMessage)
+	}
+	text, inputErr := textInput(message.Content, message.Mentions)
+	if inputErr != nil {
+		if !private {
+			return nil
+		}
+		return b.Sender.SendText(ctx, message.ChatID, unsupportedMessage)
+	}
+
+	input := text
+	if !private {
+		// Group messages are deliberately passive: only an explicit @ mention
+		// may reach the agent or produce a reply.
+		mentioned := botMentionedInContent(message.Content, message.Mentions, defaultBotName)
+		prior := b.History.Recent(message.ChatID)
+		if len(prior) == 0 && b.HistorySource != nil {
+			limit := defaultGroupHistoryLimit
+			if b.History != nil && b.History.limit > 0 {
+				limit = b.History.limit
+			}
+			if loaded, err := b.HistorySource.LoadGroupHistory(ctx, message.ChatID, limit); err == nil {
+				for _, entry := range loaded {
+					// The current event may already be visible to the history API.
+					if entry.ID != "" && entry.ID == message.ID {
+						continue
+					}
+					b.History.Record(message.ChatID, entry)
+				}
+				prior = b.History.Recent(message.ChatID)
+			}
+		}
+		b.History.LearnNames(message.Mentions)
+		if text != "" {
+			b.History.Record(message.ChatID, HistoryEntry{
+				SenderID:   message.SenderID,
+				SenderName: message.SenderName,
+				Text:       text,
+			})
+		}
+		if !mentioned {
+			return nil
+		}
+		input = b.History.ContextInput(prior, text)
+	}
+
+	var reply string
+	if text == "" {
+		reply = emptyTextMessage
+	} else if result, chatErr := b.Agent.ChatWithResult(ctx, "feishu:"+message.ChatID, input); chatErr != nil {
+		reply = "智能体暂时无法处理这条消息，请稍后再试。"
+	} else {
+		reply = cleanAgentReply(result.Content)
+	}
+
+	if private {
+		return b.Sender.SendText(ctx, message.ChatID, reply)
+	}
+	return b.Sender.ReplyText(ctx, message.ID, reply)
+}
+
+func (b *Bot) TenantIDOrDefault() string {
+	if strings.TrimSpace(b.TenantID) == "" {
+		return "feishu"
+	}
+	return strings.TrimSpace(b.TenantID)
+}
+
+func (b *Bot) claimMessage(messageID string) bool {
+	b.seenMu.Lock()
+	defer b.seenMu.Unlock()
+	if b.seenMessages == nil {
+		b.seenMessages = make(map[string]struct{})
+	}
+	if _, exists := b.seenMessages[messageID]; exists {
+		return false
+	}
+	// Keep memory bounded over a long-running connection. This is only a
+	// duplicate-delivery guard, so evicting an arbitrary old key is sufficient.
+	if len(b.seenMessages) >= 4096 {
+		for key := range b.seenMessages {
+			delete(b.seenMessages, key)
+			break
+		}
+	}
+	b.seenMessages[messageID] = struct{}{}
+	return true
+}
+
+func isBotMentioned(mentions []Mention) bool {
+	return isNamedBotMentioned(mentions, defaultBotName)
+}
+
+func isNamedBotMentioned(mentions []Mention, expectedName string) bool {
+	for _, mention := range mentions {
+		if strings.EqualFold(strings.TrimSpace(mention.Type), "bot") &&
+			strings.EqualFold(strings.TrimSpace(mention.Name), strings.TrimSpace(expectedName)) {
+			return true
+		}
+	}
+	return false
+}
+
+// botMentionedInContent requires both Feishu's mention metadata and the
+// corresponding marker in the raw message body. Some event payloads include
+// stale/over-broad mention metadata; checking the body prevents ordinary group
+// messages from reaching the agent.
+func botMentionedInContent(raw string, mentions []Mention, expectedName string) bool {
+	for _, mention := range mentions {
+		if !strings.EqualFold(strings.TrimSpace(mention.Type), "bot") {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(mention.Name), strings.TrimSpace(expectedName)) {
+			continue
+		}
+		key := strings.TrimSpace(mention.Key)
+		if key != "" && strings.Contains(raw, key) {
+			return true
+		}
+		if key == "" && strings.Contains(raw, "<at") {
+			return true
+		}
+	}
+	return false
+}
+
+func textInput(raw string, mentions []Mention) (string, error) {
+	var content struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(raw), &content); err != nil {
+		return "", err
+	}
+	return cleanFeishuText(content.Text, mentions), nil
+}
+
+func cleanFeishuText(text string, mentions []Mention) string {
+	text = html.UnescapeString(text)
+	for _, mention := range mentions {
+		key := strings.TrimSpace(mention.Key)
+		if key == "" {
+			continue
+		}
+		text = strings.ReplaceAll(text, key, mentionReplacement(mention))
+	}
+	text = atTagPattern.ReplaceAllStringFunc(text, func(raw string) string {
+		parts := atTagPattern.FindStringSubmatch(raw)
+		if len(parts) < 2 {
+			return " "
+		}
+		name := strings.TrimSpace(html.UnescapeString(parts[1]))
+		if name == "" || isBotMentionName(name, mentions) {
+			return " "
+		}
+		return "@" + name
+	})
+	return normalizeChatWhitespace(text)
+}
+
+func mentionReplacement(mention Mention) string {
+	if strings.EqualFold(mention.Type, "bot") {
+		return " "
+	}
+	name := strings.TrimSpace(mention.Name)
+	if name == "" {
+		return " "
+	}
+	return "@" + name
+}
+
+func isBotMentionName(name string, mentions []Mention) bool {
+	for _, mention := range mentions {
+		if strings.EqualFold(mention.Type, "bot") && strings.TrimSpace(mention.Name) == name {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeChatWhitespace(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	lines := strings.Split(text, "\n")
+	normalized := lines[:0]
+	for _, line := range lines {
+		line = strings.Join(strings.Fields(line), " ")
+		if line != "" {
+			normalized = append(normalized, line)
+		}
+	}
+	return strings.Join(normalized, "\n")
+}
+
+func cleanAgentReply(content string) string {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return emptyAgentReplyMessage
+	}
+	return plainTextForChat(content)
+}
+
+func textContent(text string) (string, error) {
+	content, err := json.Marshal(map[string]string{"text": text})
+	if err != nil {
+		return "", fmt.Errorf("feishu: encode text: %w", err)
+	}
+	return string(content), nil
+}

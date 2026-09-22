@@ -3,7 +3,11 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
+
+	"github.com/cortexgo/cortexgo/internal/apperror"
 )
 
 func TestRegistryInvokeValidatesSchema(t *testing.T) {
@@ -64,6 +68,32 @@ func TestRegistryInvokeRejectsInvalidInput(t *testing.T) {
 		if _, err := registry.Invoke(context.Background(), "lookup_user", input); err == nil {
 			t.Fatalf("expected error for %s", input)
 		}
+	}
+}
+
+func TestToolErrorKeepsDetailInternal(t *testing.T) {
+	secret := "Authorization: Bearer secret-token /private/config"
+	registry := NewRegistry()
+	if err := registry.Register(Definition{
+		Name:        "failing_tool",
+		Description: "Always fails",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+		Handler: func(context.Context, json.RawMessage) (json.RawMessage, error) {
+			return nil, errors.New(secret)
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := registry.Invoke(context.Background(), "failing_tool", json.RawMessage(`{}`))
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("tool error leaked detail: %v", err)
+	}
+	if public := apperror.From(err); public.Code != "tool_error" || public.Message != "tool execution failed" || public.Status != 500 {
+		t.Fatalf("public tool error = %#v", public)
+	}
+	if detail := apperror.Detail(err); !strings.Contains(detail, secret) {
+		t.Fatalf("tool detail = %q", detail)
 	}
 }
 

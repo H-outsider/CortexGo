@@ -26,16 +26,67 @@ func newID() string {
 
 type Metrics struct{ Requests, Errors, InFlight uint64 }
 
+// responseRecorder captures the final status and response size while
+// preserving streaming support for SSE handlers.
+type responseRecorder struct {
+	http.ResponseWriter
+	status      int
+	bytes       int
+	wroteHeader bool
+}
+
+func (w *responseRecorder) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.status = status
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *responseRecorder) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += n
+	return n, err
+}
+
+func (w *responseRecorder) Status() int {
+	if w.status == 0 {
+		return http.StatusOK
+	}
+	return w.status
+}
+
+func (w *responseRecorder) Bytes() int { return w.bytes }
+
+func (w *responseRecorder) Flush() {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
 func (m *Metrics) Handler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	fmt.Fprintf(w, "cortexgo_http_requests_total %d\ncortexgo_http_errors_total %d\ncortexgo_http_inflight %d\n", atomic.LoadUint64(&m.Requests), atomic.LoadUint64(&m.Errors), atomic.LoadUint64(&m.InFlight))
 }
 func (m *Metrics) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recorder := &responseRecorder{ResponseWriter: w}
 		atomic.AddUint64(&m.Requests, 1)
 		atomic.AddUint64(&m.InFlight, 1)
-		defer atomic.AddUint64(&m.InFlight, ^uint64(0))
-		next.ServeHTTP(w, r)
+		defer func() {
+			if recorder.Status() >= http.StatusBadRequest {
+				atomic.AddUint64(&m.Errors, 1)
+			}
+			atomic.AddUint64(&m.InFlight, ^uint64(0))
+		}()
+		next.ServeHTTP(recorder, r)
 	})
 }
 func requestMiddleware(next http.Handler) http.Handler {

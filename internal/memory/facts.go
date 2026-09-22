@@ -7,8 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/cortexgo/cortexgo/internal/tenant"
 )
 
 // Fact is a user-scoped long-term memory item. Values should not contain secrets.
@@ -62,7 +65,7 @@ func (s *InMemoryFactStore) Upsert(ctx context.Context, fact Fact) error {
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	id := fact.UserID + "\x00" + fact.Key
+	id := factID(ctx, fact.UserID, fact.Key)
 	var existing *Fact
 	if value, ok := s.facts[id]; ok {
 		existing = &value
@@ -96,7 +99,7 @@ func (s *InMemoryFactStore) List(ctx context.Context, userID string) ([]Fact, er
 		if fact.Sensitive && !s.policy.AllowSensitive {
 			continue
 		}
-		if fact.UserID == userID {
+		if fact.UserID == userID && strings.HasPrefix(id, tenantPrefix(ctx)) {
 			result = append(result, fact)
 		}
 	}
@@ -110,7 +113,7 @@ func (s *InMemoryFactStore) Forget(ctx context.Context, userID, key string) erro
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.facts, userID+"\x00"+key)
+	delete(s.facts, factID(ctx, userID, key))
 	return nil
 }
 
@@ -121,7 +124,7 @@ func (s *InMemoryFactStore) ForgetUser(ctx context.Context, userID string) error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, fact := range s.facts {
-		if fact.UserID == userID {
+		if fact.UserID == userID && strings.HasPrefix(id, tenantPrefix(ctx)) {
 			delete(s.facts, id)
 		}
 	}
@@ -198,7 +201,7 @@ func (s *FileFactStore) Upsert(ctx context.Context, fact Fact) error {
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	id := fact.UserID + "\x00" + fact.Key
+	id := factID(ctx, fact.UserID, fact.Key)
 	var existing *Fact
 	if value, ok := s.facts[id]; ok {
 		existing = &value
@@ -234,7 +237,7 @@ func (s *FileFactStore) List(ctx context.Context, userID string) ([]Fact, error)
 		if fact.Sensitive && !s.policy.AllowSensitive {
 			continue
 		}
-		if fact.UserID == userID {
+		if fact.UserID == userID && strings.HasPrefix(id, tenantPrefix(ctx)) {
 			result = append(result, fact)
 		}
 	}
@@ -253,7 +256,7 @@ func (s *FileFactStore) Forget(ctx context.Context, userID, key string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.facts, userID+"\x00"+key)
+	delete(s.facts, factID(ctx, userID, key))
 	return s.persistLocked()
 }
 func (s *FileFactStore) ForgetUser(ctx context.Context, userID string) error {
@@ -263,11 +266,22 @@ func (s *FileFactStore) ForgetUser(ctx context.Context, userID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, fact := range s.facts {
-		if fact.UserID == userID {
+		if fact.UserID == userID && strings.HasPrefix(id, tenantPrefix(ctx)) {
 			delete(s.facts, id)
 		}
 	}
 	return s.persistLocked()
+}
+
+func tenantPrefix(ctx context.Context) string {
+	if id := tenant.ID(ctx); id != "" {
+		return id + "\x00"
+	}
+	return ""
+}
+
+func factID(ctx context.Context, userID, key string) string {
+	return tenant.ScopeID(ctx, userID) + "\x00" + key
 }
 
 func (s *FileFactStore) persistLocked() error {

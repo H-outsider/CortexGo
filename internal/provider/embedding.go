@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -65,54 +64,56 @@ func (p OpenAICompatible) Embed(ctx context.Context, texts []string) ([][]float6
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			if attempt >= retries {
-				return nil, &Error{Op: "embed request", Err: err}
+			if !contextRetryable(requestCtx, err) || attempt >= retries {
+				return nil, classifiedError("embed request", err, attempt+1)
 			}
 			if waitErr := waitForRetry(requestCtx, retryDelay(p.RetryBackoff, attempt)); waitErr != nil {
-				return nil, &Error{Op: "embed retry", Err: waitErr}
+				return nil, classifiedError("embed retry", waitErr, attempt+1)
 			}
 			continue
 		}
-		data, readErr := io.ReadAll(resp.Body)
+		data, readErr := readResponseBody(resp.Body, p.responseLimit())
 		resp.Body.Close()
 		if readErr != nil {
-			if attempt >= retries {
-				return nil, &Error{Op: "read embed response", Err: readErr}
-			}
-			continue
+			return nil, &Error{Op: "read embed response", Kind: ErrorResponse, Attempts: attempt + 1, Err: readErr}
 		}
 		if retryableStatus(resp.StatusCode) {
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			if attempt >= retries {
-				return nil, &Error{Op: "embed", Status: resp.StatusCode, Err: fmt.Errorf("%s", strings.TrimSpace(string(data)))}
+				return nil, withAttempt(httpStatusError("embed", resp.StatusCode, data, retryAfter), attempt+1)
 			}
-			if waitErr := waitForRetry(requestCtx, retryDelay(p.RetryBackoff, attempt)); waitErr != nil {
-				return nil, &Error{Op: "embed retry", Err: waitErr}
+			delay := retryDelay(p.RetryBackoff, attempt)
+			if retryAfter > 0 {
+				delay = retryAfter
+			}
+			if waitErr := waitForRetry(requestCtx, delay); waitErr != nil {
+				return nil, classifiedError("embed retry", waitErr, attempt+1)
 			}
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, &Error{Op: "embed", Status: resp.StatusCode, Err: fmt.Errorf("%s", strings.TrimSpace(string(data)))}
+			return nil, withAttempt(httpStatusError("embed", resp.StatusCode, data, 0), attempt+1)
 		}
 		var result embeddingResponse
 		if err := json.Unmarshal(data, &result); err != nil {
-			return nil, &Error{Op: "decode embed response", Err: err}
+			return nil, &Error{Op: "decode embed response", Kind: ErrorResponse, Attempts: attempt + 1, Err: err}
 		}
 		if result.Error != nil {
-			return nil, &Error{Op: "embed", Err: fmt.Errorf("%s", result.Error.Message)}
+			return nil, &Error{Op: "embed", Kind: ErrorResponse, Attempts: attempt + 1, Err: fmt.Errorf("%s", result.Error.Message)}
 		}
 		if len(result.Data) != len(texts) {
-			return nil, &Error{Op: "embed", Err: fmt.Errorf("expected %d embeddings, got %d", len(texts), len(result.Data))}
+			return nil, &Error{Op: "embed", Kind: ErrorResponse, Attempts: attempt + 1, Err: fmt.Errorf("expected %d embeddings, got %d", len(texts), len(result.Data))}
 		}
 		vectors := make([][]float64, len(texts))
 		for _, item := range result.Data {
 			if item.Index < 0 || item.Index >= len(vectors) || len(item.Embedding) == 0 {
-				return nil, &Error{Op: "embed", Err: fmt.Errorf("invalid embedding index or vector")}
+				return nil, &Error{Op: "embed", Kind: ErrorResponse, Attempts: attempt + 1, Err: fmt.Errorf("invalid embedding index or vector")}
 			}
 			vectors[item.Index] = item.Embedding
 		}
 		for index, vector := range vectors {
 			if len(vector) == 0 {
-				return nil, &Error{Op: "embed", Err: fmt.Errorf("missing embedding at index %d", index)}
+				return nil, &Error{Op: "embed", Kind: ErrorResponse, Attempts: attempt + 1, Err: fmt.Errorf("missing embedding at index %d", index)}
 			}
 		}
 		return vectors, nil

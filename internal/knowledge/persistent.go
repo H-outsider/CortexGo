@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+
+	"github.com/cortexgo/cortexgo/internal/tenant"
 )
 
 type FileVectorIndex struct {
@@ -59,6 +61,7 @@ func (i *FileVectorIndex) Upsert(ctx context.Context, chunks []Chunk, vectors []
 		if len(vectors[n]) == 0 || norm(vectors[n]) == 0 {
 			return fmt.Errorf("knowledge: vector %d is empty or zero", n)
 		}
+		chunk = scopeChunk(ctx, chunk)
 		i.entries[chunk.ID] = vectorEntry{chunk: cloneChunk(chunk), vector: append([]float64(nil), vectors[n]...)}
 	}
 	return i.persistLocked()
@@ -81,6 +84,9 @@ func (i *FileVectorIndex) SearchVectorWithFilter(ctx context.Context, vector []f
 	i.mu.RLock()
 	results := make([]VectorResult, 0, len(i.entries))
 	for _, entry := range i.entries {
+		if entry.chunk.TenantID != tenant.ID(ctx) {
+			continue
+		}
 		if !matchesMetadata(entry.chunk.Metadata, filter) {
 			continue
 		}
@@ -112,7 +118,7 @@ func (i *FileVectorIndex) RemoveDocument(ctx context.Context, documentID string)
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	for id, entry := range i.entries {
-		if entry.chunk.DocumentID == documentID {
+		if entry.chunk.DocumentID == tenant.ScopeID(ctx, documentID) {
 			delete(i.entries, id)
 		}
 	}

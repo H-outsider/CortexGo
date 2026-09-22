@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+
+	"github.com/cortexgo/cortexgo/internal/tenant"
 )
 
 type Document struct {
@@ -19,6 +21,7 @@ type Document struct {
 type Chunk struct {
 	ID         string
 	DocumentID string
+	TenantID   string
 	Title      string
 	Text       string
 	Ordinal    int
@@ -123,6 +126,7 @@ func (i *InMemoryIndex) Add(ctx context.Context, document Document) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	for _, chunk := range chunks {
+		chunk = scopeChunk(ctx, chunk)
 		if err := i.addChunkLocked(chunk); err != nil {
 			return err
 		}
@@ -162,6 +166,9 @@ func (i *InMemoryIndex) SearchWithFilter(ctx context.Context, query string, limi
 	i.mu.RLock()
 	results := make([]Result, 0, len(i.chunks))
 	for _, chunk := range i.chunks {
+		if tenantID := tenant.ID(ctx); chunk.TenantID != tenantID {
+			continue
+		}
 		if !matchesMetadata(chunk.Metadata, filter) {
 			continue
 		}
@@ -190,11 +197,19 @@ func (i *InMemoryIndex) RemoveDocument(ctx context.Context, documentID string) e
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	for id, chunk := range i.chunks {
-		if chunk.DocumentID == documentID {
+		if chunk.DocumentID == tenant.ScopeID(ctx, documentID) {
 			delete(i.chunks, id)
 		}
 	}
 	return nil
+}
+
+func scopeChunk(ctx context.Context, chunk Chunk) Chunk {
+	tenantID := tenant.ID(ctx)
+	chunk.TenantID = tenantID
+	chunk.ID = tenant.ScopeID(ctx, chunk.ID)
+	chunk.DocumentID = tenant.ScopeID(ctx, chunk.DocumentID)
+	return chunk
 }
 
 func matchesMetadata(metadata map[string]string, filter MetadataFilter) bool {

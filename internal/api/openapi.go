@@ -7,7 +7,7 @@ import (
 
 func openAPI(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeJSON(w, 405, map[string]string{"error": "method_not_allowed"})
+		writeJSON(w, http.StatusMethodNotAllowed, errorResponse{Error: errorBody{Code: "method_not_allowed", Message: "method not allowed"}})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

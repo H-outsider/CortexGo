@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,113 @@ import (
 	"testing"
 	"time"
 )
+
+func TestOpenAICompatibleRejectsOversizedChatResponse(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		_, _ = w.Write([]byte(strings.Repeat("x", 128)))
+	}))
+	defer server.Close()
+
+	_, err := (OpenAICompatible{
+		BaseURL:          server.URL,
+		Model:            "test-model",
+		MaxResponseBytes: 32,
+		MaxRetries:       2,
+	}).Chat(context.Background(), []Message{{Role: "user", Content: "hi"}})
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("error = %v, want ErrResponseTooLarge", err)
+	}
+	if requests != 1 {
+		t.Fatalf("oversized response was retried %d times", requests)
+	}
+}
+
+func TestProviderErrorPublicMessageDoesNotExposeUpstreamDetail(t *testing.T) {
+	err := &Error{
+		Op:     "chat",
+		Status: http.StatusUnauthorized,
+		Kind:   ErrorClient,
+		Err:    errors.New("Authorization: Bearer secret-token; postgres://user:pass@db/app"),
+	}
+	code, message, status := err.PublicError()
+	if code != "provider_rejected" || message != "model provider rejected the request" || status != http.StatusBadGateway {
+		t.Fatalf("public error = %q %q %d", code, message, status)
+	}
+	if strings.Contains(message, "secret-token") || strings.Contains(message, "postgres://") {
+		t.Fatalf("public provider message leaked detail: %q", message)
+	}
+}
+
+func TestOpenAICompatibleRejectsOversizedStreamError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(strings.Repeat("x", 128)))
+	}))
+	defer server.Close()
+
+	_, err := (OpenAICompatible{BaseURL: server.URL, Model: "test-model", MaxResponseBytes: 32}).ChatStream(
+		context.Background(), []Message{{Role: "user", Content: "hi"}}, func(string) error { return nil },
+	)
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("error = %v, want ErrResponseTooLarge", err)
+	}
+}
+
+func TestOpenAICompatibleDoesNotRetryClientError(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"bad request"}`))
+	}))
+	defer server.Close()
+
+	_, err := (OpenAICompatible{BaseURL: server.URL, Model: "test", MaxRetries: 3}).Chat(
+		context.Background(), []Message{{Role: "user", Content: "hi"}},
+	)
+	var providerErr *Error
+	if !errors.As(err, &providerErr) || providerErr.Kind != ErrorClient || providerErr.Attempts != 1 {
+		t.Fatalf("error = %#v", err)
+	}
+	if requests != 1 {
+		t.Fatalf("400 response was retried: requests=%d", requests)
+	}
+}
+
+func TestOpenAICompatibleHonorsRetryAfterWithinTotalDeadline(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	_, err := (OpenAICompatible{BaseURL: server.URL, Model: "test", MaxRetries: 3, RetryBackoff: time.Nanosecond}).Chat(
+		ctx, []Message{{Role: "user", Content: "hi"}},
+	)
+	var providerErr *Error
+	if !errors.As(err, &providerErr) || providerErr.Kind != ErrorTimeout || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %#v", err)
+	}
+	if requests != 1 {
+		t.Fatalf("request retried before Retry-After elapsed: requests=%d", requests)
+	}
+}
+
+func TestRetryAfterParsesSecondsAndHTTPDate(t *testing.T) {
+	now := time.Date(2026, time.September, 22, 12, 0, 0, 0, time.UTC)
+	if got := parseRetryAfter("2", now); got != 2*time.Second {
+		t.Fatalf("seconds Retry-After = %v", got)
+	}
+	if got := parseRetryAfter(now.Add(3*time.Second).Format(http.TimeFormat), now); got != 3*time.Second {
+		t.Fatalf("date Retry-After = %v", got)
+	}
+}
 
 func TestOpenAICompatibleChatUsesOpenAIWireFormat(t *testing.T) {
 	var requestBody map[string]any

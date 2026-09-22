@@ -1,17 +1,110 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cortexgo/cortexgo/internal/agent"
 	"github.com/cortexgo/cortexgo/internal/memory"
 	"github.com/cortexgo/cortexgo/internal/provider"
+	"github.com/cortexgo/cortexgo/internal/security"
 )
+
+func TestLoggerRecordsActualStatusAndMetricsErrors(t *testing.T) {
+	s := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
+	s.Metrics = &Metrics{}
+	var mu sync.Mutex
+	statuses := make([]int, 0, 2)
+	s.Logger = func(_ string, _ string, _ string, status int, _ time.Duration) {
+		mu.Lock()
+		statuses = append(statuses, status)
+		mu.Unlock()
+	}
+	h := s.Handler()
+
+	unauthorized := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(`{"input":"hello"}`))
+	s.Authenticate = func(*http.Request) (security.Identity, bool) { return security.Identity{}, false }
+	h.ServeHTTP(unauthorized, req)
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status = %d", unauthorized.Code)
+	}
+
+	badRequest := httptest.NewRecorder()
+	s.Authenticate = nil
+	h.ServeHTTP(badRequest, httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(`{}`)))
+	if badRequest.Code != http.StatusBadRequest {
+		t.Fatalf("bad request status = %d", badRequest.Code)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(statuses) != 2 || statuses[0] != http.StatusUnauthorized || statuses[1] != http.StatusBadRequest {
+		t.Fatalf("logged statuses = %#v", statuses)
+	}
+	if got := s.Metrics.Errors; got != 2 {
+		t.Fatalf("metrics errors = %d, want 2", got)
+	}
+}
+
+func TestAuthenticationUsesORSemanticsAndDetectsInvalidMode(t *testing.T) {
+	keys := security.NewAPIKeyStore()
+	keys.Put("valid", security.Identity{Subject: "key-user", Tenant: "tenant-key"})
+	s := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
+	s.Authenticate = func(*http.Request) (security.Identity, bool) {
+		return security.Identity{}, false
+	}
+	s.APIKeys = keys
+	h := s.Handler()
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(`{"input":"hello"}`))
+	req.Header.Set("X-API-Key", "valid")
+	h.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("API key should satisfy OR authentication: %d %s", recorder.Code, recorder.Body)
+	}
+
+	invalid := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
+	invalid.AuthenticationMode = "invalid"
+	if err := invalid.ValidateAuthentication(); !errors.Is(err, ErrAuthenticationConfig) {
+		t.Fatalf("invalid mode error = %v", err)
+	}
+
+	single := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
+	single.AuthenticationMode = "single"
+	single.Authenticate = func(*http.Request) (security.Identity, bool) {
+		return security.Identity{Tenant: "custom"}, true
+	}
+	single.APIKeys = keys
+	if err := single.ValidateAuthentication(); !errors.Is(err, ErrAuthenticationConfig) {
+		t.Fatalf("single mode conflict error = %v", err)
+	}
+}
+
+func TestAuthenticationRejectsConflictingTenants(t *testing.T) {
+	keys := security.NewAPIKeyStore()
+	keys.Put("valid", security.Identity{Tenant: "tenant-key"})
+	s := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
+	s.Authenticate = func(*http.Request) (security.Identity, bool) {
+		return security.Identity{Tenant: "tenant-custom"}, true
+	}
+	s.APIKeys = keys
+	h := s.Handler()
+	req := httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(`{"input":"hello"}`))
+	req.Header.Set("X-API-Key", "valid")
+	recorder := httptest.NewRecorder()
+	h.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("conflicting tenants status = %d, want 403", recorder.Code)
+	}
+}
 
 func TestHealthAndChat(t *testing.T) {
 	h := NewServer(agent.New(provider.Echo{}, memory.NewInMemory())).Handler()
@@ -43,6 +136,70 @@ func TestChatValidation(t *testing.T) {
 	}
 }
 
+func TestHTTPErrorsAreSanitizedAndDetailedErrorsAreLogged(t *testing.T) {
+	detail := "Authorization: Bearer secret-token postgres://user:pass@db/app /private/config"
+	tests := []struct {
+		name    string
+		err     error
+		status  int
+		code    string
+		message string
+	}{
+		{
+			name:    "provider",
+			err:     &provider.Error{Op: "chat", Status: http.StatusUnauthorized, Kind: provider.ErrorClient, Err: errors.New(detail)},
+			status:  http.StatusBadGateway,
+			code:    "provider_rejected",
+			message: "model provider rejected the request",
+		},
+		{
+			name:    "unknown",
+			err:     errors.New(detail),
+			status:  http.StatusInternalServerError,
+			code:    "internal_error",
+			message: "internal server error",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := NewServer(agent.New(sensitiveModel{err: test.err}, memory.NewInMemory()))
+			var logged error
+			s.ErrorLogger = func(_, _, _ string, err error) { logged = err }
+			recorder := httptest.NewRecorder()
+			s.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(`{"input":"hello"}`)))
+			if recorder.Code != test.status {
+				t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body)
+			}
+			var response errorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Error.Code != test.code || response.Error.Message != test.message {
+				t.Fatalf("response error = %#v", response.Error)
+			}
+			if strings.Contains(recorder.Body.String(), detail) || strings.Contains(recorder.Body.String(), "secret-token") || strings.Contains(recorder.Body.String(), "postgres://") {
+				t.Fatalf("response leaked internal detail: %s", recorder.Body)
+			}
+			if logged == nil || !strings.Contains(logged.Error(), detail) {
+				t.Fatalf("internal error was not logged: %v", logged)
+			}
+		})
+	}
+}
+
+func TestStreamingErrorsAreSanitized(t *testing.T) {
+	detail := "Authorization: Bearer stream-secret /private/provider"
+	s := NewServer(agent.New(sensitiveModel{err: &provider.Error{Op: "stream", Kind: provider.ErrorServer, Err: errors.New(detail)}}, memory.NewInMemory()))
+	recorder := httptest.NewRecorder()
+	s.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(`{"input":"hello","stream":true}`)))
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"code":"provider_unavailable"`) {
+		t.Fatalf("stream response: %d %s", recorder.Code, recorder.Body)
+	}
+	if strings.Contains(recorder.Body.String(), detail) || strings.Contains(recorder.Body.String(), "stream-secret") || strings.Contains(recorder.Body.String(), "/private/provider") {
+		t.Fatalf("stream response leaked internal detail: %s", recorder.Body)
+	}
+}
+
 func TestTenantRBACAndRateLimit(t *testing.T) {
 	s := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
 	s.ResolveTenant = HeaderTenantResolver
@@ -61,4 +218,10 @@ func TestTenantRBACAndRateLimit(t *testing.T) {
 	if r := request(); r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
 		t.Fatalf("limited request: %d headers=%v", r.Code, r.Header())
 	}
+}
+
+type sensitiveModel struct{ err error }
+
+func (m sensitiveModel) Chat(context.Context, []provider.Message) (provider.ChatResult, error) {
+	return provider.ChatResult{}, m.err
 }

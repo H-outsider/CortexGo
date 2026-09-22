@@ -3,10 +3,26 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
+
+func TestOpenAICompatibleEmbedRejectsOversizedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", 128)))
+	}))
+	defer server.Close()
+
+	_, err := (OpenAICompatible{
+		BaseURL: server.URL, Model: "embed-test", MaxResponseBytes: 32,
+	}).Embed(context.Background(), []string{"one"})
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("error = %v, want ErrResponseTooLarge", err)
+	}
+}
 
 func TestOpenAICompatibleEmbedUsesWireFormat(t *testing.T) {
 	var request map[string]any

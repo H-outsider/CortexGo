@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
+	"github.com/cortexgo/cortexgo/internal/apperror"
 	"github.com/cortexgo/cortexgo/internal/core"
 	"github.com/cortexgo/cortexgo/internal/memory"
 	"github.com/cortexgo/cortexgo/internal/provider"
@@ -32,7 +34,9 @@ type Agent struct {
 	summarizer    memory.SummaryFunc
 	telemetry     telemetry.Recorder
 	costMonitor   *telemetry.CostMonitor
+	systemPrompt  string
 	eventSink     core.EventSink
+	sessionLocker SessionLocker
 }
 
 type ChatResult = provider.ChatResult
@@ -110,7 +114,23 @@ func WithCostMonitor(monitor telemetry.CostMonitor) Option {
 	return func(a *Agent) { a.costMonitor = &monitor }
 }
 
+// WithSystemPrompt adds a stable instruction to every model request.
+// The prompt is sent to the model but is not persisted as conversation history.
+func WithSystemPrompt(prompt string) Option {
+	return func(a *Agent) { a.systemPrompt = strings.TrimSpace(prompt) }
+}
+
 func WithEventSink(sink core.EventSink) Option { return func(a *Agent) { a.eventSink = sink } }
+
+// WithSessionLocker replaces the default in-process session serializer. A
+// distributed implementation can be injected for multi-instance deployments.
+func WithSessionLocker(locker SessionLocker) Option {
+	return func(a *Agent) {
+		if locker != nil {
+			a.sessionLocker = locker
+		}
+	}
+}
 
 func New(model provider.ChatModel, store memory.Store, options ...Option) *Agent {
 	a := &Agent{
@@ -118,11 +138,27 @@ func New(model provider.ChatModel, store memory.Store, options ...Option) *Agent
 		memory:        store,
 		maxToolRounds: defaultMaxToolRounds,
 		toolTimeout:   defaultToolTimeout,
+		sessionLocker: NewLocalSessionLocker(),
 	}
 	for _, option := range options {
 		option(a)
 	}
 	return a
+}
+
+// Validate checks the dependencies required to execute a chat. It is safe to
+// call during application startup; Chat also calls it before doing any work.
+func (a *Agent) Validate() error {
+	if a == nil {
+		return &ConfigError{Field: "agent"}
+	}
+	if isNilDependency(a.model) {
+		return &ConfigError{Field: "model"}
+	}
+	if isNilDependency(a.memory) {
+		return &ConfigError{Field: "memory"}
+	}
+	return nil
 }
 
 func (a *Agent) Chat(ctx context.Context, sessionID, input string) (string, error) {
@@ -144,11 +180,54 @@ func (a *Agent) ChatStreamWithResult(ctx context.Context, sessionID, input strin
 }
 
 func (a *Agent) run(ctx context.Context, sessionID, input string, stream bool, onDelta func(string) error) (ChatResult, error) {
+	if err := a.Validate(); err != nil {
+		return ChatResult{}, err
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return ChatResult{}, &ConfigError{Field: "sessionID"}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if a.sessionLocker != nil {
+		release, err := a.sessionLocker.Acquire(ctx, sessionKey(ctx, sessionID))
+		if err != nil {
+			return ChatResult{}, fmt.Errorf("agent: acquire session lock: %w", err)
+		}
+		defer release()
+	}
 	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
 	a.emit(ctx, core.Event{ID: runID + ":started", RunID: runID, TaskID: sessionID, Type: "run.started", Time: time.Now().UTC()})
-	history, err := a.memory.List(ctx, sessionID)
-	if err != nil {
-		return ChatResult{}, err
+	var history []provider.Message
+	var historyVersion uint64
+	versionedStore, versioned := a.memory.(memory.VersionedStore)
+	if versioned {
+		snapshot, err := versionedStore.Load(ctx, sessionID)
+		if err != nil {
+			return ChatResult{}, err
+		}
+		history = snapshot.Messages
+		historyVersion = snapshot.Version
+	} else {
+		var err error
+		history, err = a.memory.List(ctx, sessionID)
+		if err != nil {
+			return ChatResult{}, err
+		}
+	}
+	replaceHistory := func(messages []provider.Message) error {
+		if versioned {
+			newVersion, err := versionedStore.ReplaceIfVersion(ctx, sessionID, historyVersion, messages...)
+			if err != nil {
+				return err
+			}
+			historyVersion = newVersion
+			return nil
+		}
+		if replacer, ok := a.memory.(memory.ReplaceStore); ok {
+			return replacer.Replace(ctx, sessionID, messages...)
+		}
+		return nil
 	}
 	historyStart := len(history)
 	if a.tokenBudget > 0 {
@@ -159,10 +238,8 @@ func (a *Agent) run(ctx context.Context, sessionID, input string, stream bool, o
 			if compactErr != nil {
 				return ChatResult{}, compactErr
 			}
-			if replacer, ok := a.memory.(memory.ReplaceStore); ok {
-				if err := replacer.Replace(ctx, sessionID, compacted...); err != nil {
-					return ChatResult{}, fmt.Errorf("agent: persist token-compacted history: %w", err)
-				}
+			if err := replaceHistory(compacted); err != nil {
+				return ChatResult{}, fmt.Errorf("agent: persist token-compacted history: %w", err)
 			}
 			history = compacted
 			historyStart = len(history)
@@ -173,10 +250,8 @@ func (a *Agent) run(ctx context.Context, sessionID, input string, stream bool, o
 		if compactErr != nil {
 			return ChatResult{}, compactErr
 		}
-		if replacer, ok := a.memory.(memory.ReplaceStore); ok {
-			if err := replacer.Replace(ctx, sessionID, compacted...); err != nil {
-				return ChatResult{}, fmt.Errorf("agent: persist compacted history: %w", err)
-			}
+		if err := replaceHistory(compacted); err != nil {
+			return ChatResult{}, fmt.Errorf("agent: persist compacted history: %w", err)
 		}
 		history = compacted
 		historyStart = len(history)
@@ -186,11 +261,18 @@ func (a *Agent) run(ctx context.Context, sessionID, input string, stream bool, o
 	totalUsage := provider.Usage{}
 	var streamed strings.Builder
 	streamDelta := onDelta
+	modelCtx := ctx
+	var cancelStream context.CancelFunc
 	if stream {
+		modelCtx, cancelStream = context.WithCancel(ctx)
+		defer cancelStream()
 		streamDelta = func(delta string) error {
 			streamed.WriteString(delta)
 			if onDelta != nil {
-				return onDelta(delta)
+				if err := onDelta(delta); err != nil {
+					cancelStream()
+					return err
+				}
 			}
 			return nil
 		}
@@ -198,7 +280,7 @@ func (a *Agent) run(ctx context.Context, sessionID, input string, stream bool, o
 
 	for round := 0; ; round++ {
 		started := time.Now()
-		result, err := a.callModel(ctx, transcript, stream, streamDelta, options)
+		result, err := a.callModel(modelCtx, a.messagesForModel(transcript), stream, streamDelta, options)
 		a.emit(ctx, core.Event{ID: fmt.Sprintf("%s:model:%d", runID, round), RunID: runID, TaskID: sessionID, Type: "model.completed", Time: time.Now().UTC(), Payload: mustJSON(result)})
 		event := telemetry.ModelEvent{Operation: "chat", StartedAt: started, Duration: time.Since(started), Usage: result.Usage, Err: err, Model: result.Model}
 		if a.costMonitor != nil {
@@ -221,7 +303,11 @@ func (a *Agent) run(ctx context.Context, sessionID, input string, stream bool, o
 				Role:    "assistant",
 				Content: assistantContent,
 			})
-			if err := a.memory.Append(ctx, sessionID, transcript[historyStart:]...); err != nil {
+			if versioned {
+				if _, err := versionedStore.AppendIfVersion(ctx, sessionID, historyVersion, transcript[historyStart:]...); err != nil {
+					return ChatResult{}, fmt.Errorf("agent: persist conversation: %w", err)
+				}
+			} else if err := a.memory.Append(ctx, sessionID, transcript[historyStart:]...); err != nil {
 				return ChatResult{}, err
 			}
 			a.emit(ctx, core.Event{ID: runID + ":completed", RunID: runID, TaskID: sessionID, Type: "run.completed", Time: time.Now().UTC()})
@@ -244,7 +330,7 @@ func (a *Agent) run(ctx context.Context, sessionID, input string, stream bool, o
 			a.emit(ctx, core.Event{ID: runID + ":tool:" + call.ID + ":started", RunID: runID, TaskID: sessionID, Type: "tool.started", Time: time.Now().UTC(), Payload: mustJSON(call)})
 			output, invokeErr := a.invokeTool(ctx, sessionID, call)
 			if invokeErr != nil {
-				errorOutput, _ := json.Marshal(map[string]string{"error": invokeErr.Error()})
+				errorOutput, _ := json.Marshal(map[string]string{"error": apperror.From(invokeErr).Message})
 				output = errorOutput
 			}
 			transcript = append(transcript, provider.Message{
@@ -255,6 +341,28 @@ func (a *Agent) run(ctx context.Context, sessionID, input string, stream bool, o
 			a.emit(ctx, core.Event{ID: runID + ":tool:" + call.ID + ":completed", RunID: runID, TaskID: sessionID, Type: "tool.completed", Time: time.Now().UTC(), Payload: mustJSON(map[string]any{"call_id": call.ID, "error": errorString(invokeErr)})})
 		}
 	}
+}
+
+func isNilDependency(value any) bool {
+	if value == nil {
+		return true
+	}
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func (a *Agent) messagesForModel(transcript []provider.Message) []provider.Message {
+	if a.systemPrompt == "" {
+		return transcript
+	}
+	messages := make([]provider.Message, 0, len(transcript)+1)
+	messages = append(messages, provider.Message{Role: "system", Content: a.systemPrompt})
+	return append(messages, transcript...)
 }
 
 func compactTokenHistory(ctx context.Context, history []provider.Message, budget int, summarize memory.SummaryFunc) ([]provider.Message, error) {
@@ -364,7 +472,7 @@ func errorString(err error) string {
 	if err == nil {
 		return ""
 	}
-	return err.Error()
+	return apperror.Detail(err)
 }
 
 func safeAudit(logger ToolAuditLogger, ctx context.Context, event ToolAuditEvent) {
