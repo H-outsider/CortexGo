@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,8 +15,74 @@ import (
 	"github.com/cortexgo/cortexgo/internal/agent"
 	"github.com/cortexgo/cortexgo/internal/memory"
 	"github.com/cortexgo/cortexgo/internal/provider"
+	"github.com/cortexgo/cortexgo/internal/reliability"
 	"github.com/cortexgo/cortexgo/internal/security"
 )
+
+func TestCORSWhitelistAndPreflight(t *testing.T) {
+	s := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
+	s.CORS = CORSConfig{
+		AllowedOrigins: []string{"https://app.example.com"},
+		AllowedMethods: []string{http.MethodPost, http.MethodOptions},
+		AllowedHeaders: []string{"Content-Type", "Authorization"},
+		MaxAge:         10 * time.Minute,
+	}
+	h := s.Handler()
+
+	preflight := httptest.NewRequest(http.MethodOptions, "/chat", nil)
+	preflight.Header.Set("Origin", "https://app.example.com")
+	preflight.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	preflight.Header.Set("Access-Control-Request-Headers", "content-type, authorization")
+	recorder := httptest.NewRecorder()
+	h.ServeHTTP(recorder, preflight)
+	if recorder.Code != http.StatusNoContent || recorder.Header().Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("preflight: status=%d headers=%v", recorder.Code, recorder.Header())
+	}
+	if recorder.Header().Get("Access-Control-Max-Age") != "600" || !strings.Contains(recorder.Header().Get("Vary"), "Origin") {
+		t.Fatalf("preflight cache headers=%v", recorder.Header())
+	}
+
+	disallowed := httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(`{"input":"hello"}`))
+	disallowed.Header.Set("Origin", "https://evil.example")
+	recorder = httptest.NewRecorder()
+	h.ServeHTTP(recorder, disallowed)
+	if recorder.Code != http.StatusForbidden || recorder.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("disallowed origin: status=%d headers=%v", recorder.Code, recorder.Header())
+	}
+
+	badHeaders := httptest.NewRequest(http.MethodOptions, "/chat", nil)
+	badHeaders.Header.Set("Origin", "https://app.example.com")
+	badHeaders.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	badHeaders.Header.Set("Access-Control-Request-Headers", "X-Forbidden")
+	recorder = httptest.NewRecorder()
+	h.ServeHTTP(recorder, badHeaders)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("disallowed preflight headers status=%d", recorder.Code)
+	}
+}
+
+func TestSecurityHeadersAreApplied(t *testing.T) {
+	s := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
+	s.SecurityHeaders.HSTS = "max-age=31536000; includeSubDomains"
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.TLS = &tls.ConnectionState{}
+	recorder := httptest.NewRecorder()
+	s.Handler().ServeHTTP(recorder, req)
+	for header, want := range map[string]string{
+		"X-Content-Type-Options":    "nosniff",
+		"X-Frame-Options":           "DENY",
+		"Referrer-Policy":           "no-referrer",
+		"Permissions-Policy":        "camera=(), microphone=(), geolocation=()",
+		"Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+	} {
+		if got := recorder.Header().Get(header); got != want {
+			t.Fatalf("%s=%q, want %q", header, got, want)
+		}
+	}
+	if !strings.Contains(recorder.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Fatalf("CSP=%q", recorder.Header().Get("Content-Security-Policy"))
+	}
+}
 
 func TestLoggerRecordsActualStatusAndMetricsErrors(t *testing.T) {
 	s := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
@@ -217,6 +284,42 @@ func TestTenantRBACAndRateLimit(t *testing.T) {
 	}
 	if r := request(); r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
 		t.Fatalf("limited request: %d headers=%v", r.Code, r.Header())
+	}
+}
+
+func TestUnifiedAdmissionReturnsRecognizableBudgetError(t *testing.T) {
+	s := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
+	s.Admission = reliability.NewAdmissionController(nil, reliability.AdmissionLimit{MaxTokens: 5})
+	s.AdmissionEstimator = func(_, _ string) (int, float64) { return 6, 0 }
+	recorder := httptest.NewRecorder()
+	s.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(`{"input":"hello"}`)))
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body)
+	}
+	var response errorResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Error.Code != "token_budget_exceeded" || recorder.Header().Get("Retry-After") == "" {
+		t.Fatalf("response=%#v headers=%v", response, recorder.Header())
+	}
+}
+
+func TestUnifiedAdmissionRetainsEstimateWhenProviderOmitsUsage(t *testing.T) {
+	s := NewServer(agent.New(provider.Echo{}, memory.NewInMemory()))
+	s.Admission = reliability.NewAdmissionController(nil, reliability.AdmissionLimit{MaxTokens: 7})
+	s.AdmissionEstimator = func(_, _ string) (int, float64) { return 4, 0 }
+	h := s.Handler()
+
+	first := httptest.NewRecorder()
+	h.ServeHTTP(first, httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(`{"input":"first"}`)))
+	if first.Code != http.StatusOK {
+		t.Fatalf("first request: status=%d body=%s", first.Code, first.Body)
+	}
+	second := httptest.NewRecorder()
+	h.ServeHTTP(second, httptest.NewRequest(http.MethodPost, "/chat", strings.NewReader(`{"input":"second"}`)))
+	if second.Code != http.StatusTooManyRequests || !strings.Contains(second.Body.String(), `"code":"token_budget_exceeded"`) {
+		t.Fatalf("second request: status=%d body=%s", second.Code, second.Body)
 	}
 }
 

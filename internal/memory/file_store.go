@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -22,18 +23,29 @@ type FileStore struct {
 	path     string
 	sessions map[string][]provider.Message
 	versions map[string]uint64
+	metadata map[string]SessionMetadata
+	policy   LifecyclePolicy
+	now      func() time.Time
 }
 
 type fileStoreData struct {
 	Sessions map[string][]provider.Message `json:"sessions"`
 	Versions map[string]uint64             `json:"versions"`
+	Metadata map[string]SessionMetadata    `json:"metadata,omitempty"`
 }
 
-func OpenFileStore(path string) (*FileStore, error) {
+func OpenFileStore(path string, policies ...LifecyclePolicy) (*FileStore, error) {
 	if path == "" {
 		return nil, fmt.Errorf("memory: file path is required")
 	}
-	store := &FileStore{path: path, sessions: make(map[string][]provider.Message), versions: make(map[string]uint64)}
+	policy := LifecyclePolicy{MaxMessages: DefaultMaxSessionMessages}
+	if len(policies) > 0 {
+		policy = normalizePolicy(policies[0])
+	}
+	store := &FileStore{
+		path: path, sessions: make(map[string][]provider.Message), versions: make(map[string]uint64),
+		metadata: make(map[string]SessionMetadata), policy: policy, now: time.Now,
+	}
 	if err := store.withDiskLock(context.Background(), func() error { return nil }); err != nil {
 		return nil, err
 	}
@@ -69,6 +81,7 @@ func (s *FileStore) Delete(ctx context.Context, sessionID string) error {
 		key := tenant.ScopeID(ctx, sessionID)
 		delete(s.sessions, key)
 		s.versions[key]++
+		delete(s.metadata, key)
 		return s.persistLocked()
 	})
 }
@@ -93,8 +106,14 @@ func (s *FileStore) Load(ctx context.Context, sessionID string) (Snapshot, error
 	var snapshot Snapshot
 	err := s.withDiskLock(ctx, func() error {
 		key := tenant.ScopeID(ctx, sessionID)
-		snapshot = Snapshot{Messages: cloneMessages(s.sessions[key]), Version: s.versions[key]}
-		return nil
+		if _, exists := s.metadata[key]; exists {
+			s.updateMetadataLocked(ctx, key, sessionID, false)
+		}
+		snapshot = Snapshot{Messages: cloneMessages(s.sessions[key]), Version: s.versions[key], Metadata: s.metadata[key]}
+		if snapshot.Metadata.CreatedAt.IsZero() {
+			return nil
+		}
+		return s.persistLocked()
 	})
 	return snapshot, err
 }
@@ -122,8 +141,12 @@ func (s *FileStore) append(ctx context.Context, sessionID string, expected *uint
 		if expected != nil && s.versions[key] != *expected {
 			return &VersionConflictError{SessionID: sessionID, Expected: *expected, Actual: s.versions[key]}
 		}
-		s.sessions[key] = append(s.sessions[key], cloneMessages(messages)...)
+		if metadata := s.metadata[key]; metadata.ArchivedAt != nil {
+			return &SessionArchivedError{SessionID: sessionID}
+		}
+		s.sessions[key] = trimMessages(append(s.sessions[key], cloneMessages(messages)...), s.policy.MaxMessages)
 		s.versions[key]++
+		s.updateMetadataLocked(ctx, key, sessionID, true)
 		version = s.versions[key]
 		return s.persistLocked()
 	})
@@ -145,13 +168,121 @@ func (s *FileStore) replace(ctx context.Context, sessionID string, expected *uin
 		if expected != nil && s.versions[key] != *expected {
 			return &VersionConflictError{SessionID: sessionID, Expected: *expected, Actual: s.versions[key]}
 		}
-		s.sessions[key] = cloneMessages(messages)
+		if metadata := s.metadata[key]; metadata.ArchivedAt != nil {
+			return &SessionArchivedError{SessionID: sessionID}
+		}
+		s.sessions[key] = trimMessages(messages, s.policy.MaxMessages)
 		s.versions[key]++
+		s.updateMetadataLocked(ctx, key, sessionID, true)
 		version = s.versions[key]
 		return s.persistLocked()
 	})
 	return version, err
 }
+
+func (s *FileStore) updateMetadataLocked(ctx context.Context, key, sessionID string, write bool) {
+	now := s.now().UTC()
+	metadata := s.metadata[key]
+	if metadata.CreatedAt.IsZero() {
+		metadata = SessionMetadata{TenantID: tenant.ID(ctx), SessionID: sessionID, CreatedAt: now}
+	}
+	metadata.LastAccessedAt = now
+	if write {
+		metadata.UpdatedAt = now
+	}
+	metadata.MessageCount = len(s.sessions[key])
+	metadata.Version = s.versions[key]
+	s.metadata[key] = metadata
+}
+
+func (s *FileStore) populateMissingMetadataLocked() {
+	now := s.now().UTC()
+	for key, messages := range s.sessions {
+		if metadata := s.metadata[key]; !metadata.CreatedAt.IsZero() {
+			continue
+		}
+		tenantID, sessionID := "", key
+		if parts := strings.SplitN(key, "\x00", 2); len(parts) == 2 {
+			tenantID, sessionID = parts[0], parts[1]
+		}
+		s.metadata[key] = SessionMetadata{
+			TenantID: tenantID, SessionID: sessionID, CreatedAt: now,
+			UpdatedAt: now, LastAccessedAt: now, MessageCount: len(messages), Version: s.versions[key],
+		}
+	}
+}
+
+func (s *FileStore) Metadata(ctx context.Context, sessionID string) (SessionMetadata, error) {
+	if err := contextError(ctx); err != nil {
+		return SessionMetadata{}, err
+	}
+	if sessionID == "" {
+		return SessionMetadata{}, fmt.Errorf("memory: session ID is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var metadata SessionMetadata
+	err := s.withDiskLock(ctx, func() error {
+		metadata = s.metadata[tenant.ScopeID(ctx, sessionID)]
+		return nil
+	})
+	return metadata, err
+}
+
+func (s *FileStore) ListPage(ctx context.Context, sessionID string, request PageRequest) (MessagePage, error) {
+	messages, err := s.List(ctx, sessionID)
+	if err != nil {
+		return MessagePage{}, err
+	}
+	return pageMessages(messages, request), nil
+}
+
+func (s *FileStore) Archive(ctx context.Context, sessionID string) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
+	if sessionID == "" {
+		return fmt.Errorf("memory: session ID is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.withDiskLock(ctx, func() error {
+		key := tenant.ScopeID(ctx, sessionID)
+		s.updateMetadataLocked(ctx, key, sessionID, false)
+		now := s.now().UTC()
+		metadata := s.metadata[key]
+		metadata.ArchivedAt = &now
+		metadata.UpdatedAt = now
+		s.metadata[key] = metadata
+		return s.persistLocked()
+	})
+}
+
+func (s *FileStore) CleanupExpired(ctx context.Context, before time.Time) (int64, error) {
+	if err := contextError(ctx); err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var deleted int64
+	err := s.withDiskLock(ctx, func() error {
+		for key, metadata := range s.metadata {
+			if !metadata.LastAccessedAt.IsZero() && metadata.LastAccessedAt.Before(before) {
+				delete(s.sessions, key)
+				delete(s.versions, key)
+				delete(s.metadata, key)
+				deleted++
+			}
+		}
+		if deleted == 0 {
+			return nil
+		}
+		return s.persistLocked()
+	})
+	return deleted, err
+}
+
+func (s *FileStore) LifecyclePolicy() LifecyclePolicy { return s.policy }
 
 func (s *FileStore) withDiskLock(ctx context.Context, fn func() error) error {
 	if ctx == nil {
@@ -191,6 +322,7 @@ func (s *FileStore) reloadLocked() error {
 	if os.IsNotExist(err) {
 		s.sessions = make(map[string][]provider.Message)
 		s.versions = make(map[string]uint64)
+		s.metadata = make(map[string]SessionMetadata)
 		return nil
 	}
 	if err != nil {
@@ -200,9 +332,14 @@ func (s *FileStore) reloadLocked() error {
 	if err := json.Unmarshal(data, &stored); err == nil && stored.Sessions != nil {
 		s.sessions = stored.Sessions
 		s.versions = stored.Versions
+		s.metadata = stored.Metadata
 		if s.versions == nil {
 			s.versions = make(map[string]uint64)
 		}
+		if s.metadata == nil {
+			s.metadata = make(map[string]SessionMetadata)
+		}
+		s.populateMissingMetadataLocked()
 		return nil
 	}
 	var legacy map[string][]provider.Message
@@ -211,14 +348,16 @@ func (s *FileStore) reloadLocked() error {
 	}
 	s.sessions = legacy
 	s.versions = make(map[string]uint64, len(legacy))
+	s.metadata = make(map[string]SessionMetadata, len(legacy))
 	for key := range legacy {
 		s.versions[key] = 1
 	}
+	s.populateMissingMetadataLocked()
 	return nil
 }
 
 func (s *FileStore) persistLocked() error {
-	data, err := json.MarshalIndent(fileStoreData{Sessions: s.sessions, Versions: s.versions}, "", "  ")
+	data, err := json.MarshalIndent(fileStoreData{Sessions: s.sessions, Versions: s.versions, Metadata: s.metadata}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("memory: encode store: %w", err)
 	}

@@ -6,12 +6,33 @@ import (
 )
 
 func TestSplitDocumentPreservesUnicodeAndMetadata(t *testing.T) {
-	chunks, err := SplitDocument(Document{ID: "doc-1", Title: "指南", Content: "第一段内容。第二段内容，包含中文。", Metadata: map[string]string{"team": "core"}}, ChunkOptions{MaxCharacters: 10, Overlap: 2})
+	chunks, err := SplitDocument(Document{ID: "doc-1", Title: "指南", Source: "guide.md", Content: "第一段内容。第二段内容，包含中文。", Metadata: map[string]string{"team": "core"}}, ChunkOptions{MaxCharacters: 10, Overlap: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(chunks) < 2 || chunks[0].ID != "doc-1:0" || chunks[0].Metadata["team"] != "core" {
+	if len(chunks) < 2 || chunks[0].ID != "doc-1:0" || chunks[0].Metadata["team"] != "core" || chunks[0].Source != "guide.md" {
 		t.Fatalf("unexpected chunks: %#v", chunks)
+	}
+}
+
+func TestSplitDocumentPreservesPageCitations(t *testing.T) {
+	chunks, err := SplitDocument(Document{
+		ID: "manual", Source: "manual.pdf",
+		Pages: []DocumentPage{{Number: 1, Content: "first page"}, {Number: 3, Content: "third page"}},
+	}, ChunkOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) != 2 || chunks[0].Page != 1 || chunks[1].Page != 3 || chunks[1].Ordinal != 1 {
+		t.Fatalf("page chunks=%#v", chunks)
+	}
+	first := CitationForChunk(chunks[0])
+	second := CitationForChunk(chunks[1])
+	if first.ID == "" || first.ID == second.ID || first.Source != "manual.pdf" || first.Page != 1 || first.ChunkOrdinal != 0 {
+		t.Fatalf("citations=%#v %#v", first, second)
+	}
+	if again := CitationForChunk(chunks[0]); again.ID != first.ID {
+		t.Fatalf("citation ID is not stable: %q != %q", again.ID, first.ID)
 	}
 }
 
@@ -63,5 +84,58 @@ func TestIndexMetadataFilterAndIncrementalUpdate(t *testing.T) {
 	}
 	if got, _ := index.SearchWithFilter(ctx, "new", 5, MetadataFilter{"team": "a"}); len(got) != 0 {
 		t.Fatalf("filter mismatch: %#v", got)
+	}
+}
+
+func TestBM25UsesCorpusIDF(t *testing.T) {
+	index := NewInMemoryIndex()
+	for _, document := range []Document{
+		{ID: "one", Content: "common rare"},
+		{ID: "two", Content: "common other"},
+		{ID: "three", Content: "common another"},
+	} {
+		if err := index.Add(context.Background(), document); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rare, err := index.Search(context.Background(), "rare", 3)
+	if err != nil || len(rare) != 1 {
+		t.Fatalf("rare=%#v err=%v", rare, err)
+	}
+	common, err := index.Search(context.Background(), "common", 3)
+	if err != nil || len(common) != 3 {
+		t.Fatalf("common=%#v err=%v", common, err)
+	}
+	if rare[0].LexicalScore <= common[0].LexicalScore || rare[0].Score != rare[0].LexicalScore {
+		t.Fatalf("IDF was not reflected: rare=%#v common=%#v", rare[0], common[0])
+	}
+}
+
+func TestBM25FieldWeightsTitleAndMetadata(t *testing.T) {
+	options := DefaultBM25Options()
+	options.TitleWeight = 4
+	options.MetadataWeight = 4
+	index, err := NewInMemoryIndexWithOptions(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	documents := []Document{
+		{ID: "title", Title: "needle", Content: "filler"},
+		{ID: "metadata", Content: "filler", Metadata: map[string]string{"topic": "tagged"}},
+		{ID: "content-title", Content: "needle"},
+		{ID: "content-metadata", Content: "tagged"},
+	}
+	for _, document := range documents {
+		if err := index.Add(context.Background(), document); err != nil {
+			t.Fatal(err)
+		}
+	}
+	title, err := index.Search(context.Background(), "needle", 4)
+	if err != nil || len(title) < 2 || title[0].Chunk.DocumentID != "title" {
+		t.Fatalf("title weighting results=%#v err=%v", title, err)
+	}
+	metadata, err := index.Search(context.Background(), "tagged", 4)
+	if err != nil || len(metadata) < 2 || metadata[0].Chunk.DocumentID != "metadata" {
+		t.Fatalf("metadata weighting results=%#v err=%v", metadata, err)
 	}
 }

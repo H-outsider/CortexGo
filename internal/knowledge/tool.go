@@ -41,12 +41,23 @@ func SearchTool(index Index) tool.Definition {
 			}
 			response := make([]map[string]any, 0, len(results))
 			for _, result := range results {
+				citation := result.Citation
+				if citation.ID == "" {
+					citation = CitationForChunk(result.Chunk)
+				}
 				response = append(response, map[string]any{
-					"citation":    result.Chunk.ID,
-					"document_id": result.Chunk.DocumentID,
-					"title":       result.Chunk.Title,
-					"text":        result.Chunk.Text,
-					"score":       result.Score,
+					"citation":      citation.ID,
+					"citation_id":   citation.ID,
+					"document_id":   citation.DocumentID,
+					"source":        citation.Source,
+					"page":          citation.Page,
+					"chunk_ordinal": citation.ChunkOrdinal,
+					"title":         result.Chunk.Title,
+					"text":          result.Chunk.Text,
+					"score":         result.Score,
+					"lexical_score": result.LexicalScore,
+					"vector_score":  result.VectorScore,
+					"rerank_score":  result.RerankScore,
 				})
 			}
 			return json.Marshal(response)

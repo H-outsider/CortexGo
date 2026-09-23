@@ -340,7 +340,7 @@ go run ./cmd/cortexgo \
 - Knowledge 已补充 OCR 运行时检测、文档版本哈希、异步增量导入/进度查询和 BM25 风格词频饱和；表格/图片/脚注的完整版面语义与生产级重排模型仍需专用解析器和模型适配。
 - `internal/core` 定义统一 `Task`、`Run`、`Event`、`Tool` 和 `EventSink` 契约，作为后台任务、Agent 执行和事件观测的公共边界。
 - Agent 已将既有“思考/行动/观察”工具循环暴露为 ReAct 事件流，支持通过 `WithEventSink` 接入实时 UI、审计或消息队列。
-- `internal/tasks` 已提供异步队列、worker 并发、任务状态、指数退避重试和死信状态，以及基础五字段 Cron 调度；生产环境仍需持久化队列、分布式锁和 misfire 策略。任务可通过 `Retryable`/`Permanent` 标记错误，默认未知错误不重试。
+- `internal/tasks` 已提供异步队列、worker 并发、`Shutdown`/`Wait` 生命周期、任务 panic 隔离、任务状态、指数退避重试和死信状态；Cron 使用标准 5 字段解析器，支持步长、范围、列表、显式时区和 skip/run-once/run-all misfire 策略。生产环境仍需持久化队列和分布式锁。任务可通过 `Retryable`/`Permanent` 标记错误，默认未知错误不重试。
 - `tasks.GORMStore` 已提供 PostgreSQL/GORM 持久化任务模型、迁移、lease 领取、重试和状态更新；`Claim` 对 PostgreSQL 使用 `FOR UPDATE SKIP LOCKED`，其他数据库使用候选重试加条件更新，过期 `running` 任务可重新领取；`Complete` 校验 worker 与有效 lease，临时错误进入 `Retrying` 并按 `RetryPolicy` 指数退避，永久错误或超过最大次数进入 `DeadLetter`。payload 编解码、连接池和清理策略由业务层配置。
 - 新增 `MilvusVectorStore`，通过最小 `MilvusClient` 接口桥接官方 Milvus SDK，避免核心包绑定 SDK 版本。
 - Provider 增加 GLM、DeepSeek、Qwen、Groq 端点预设和统一工厂，模型协议仍由 OpenAI-compatible 适配层统一处理。

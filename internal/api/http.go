@@ -13,6 +13,8 @@ import (
 
 	"github.com/cortexgo/cortexgo/internal/agent"
 	"github.com/cortexgo/cortexgo/internal/apperror"
+	"github.com/cortexgo/cortexgo/internal/provider"
+	"github.com/cortexgo/cortexgo/internal/reliability"
 	"github.com/cortexgo/cortexgo/internal/security"
 	tenantctx "github.com/cortexgo/cortexgo/internal/tenant"
 )
@@ -24,11 +26,21 @@ type Server struct {
 	Authorizer    Authorizer
 	Authenticate  func(*http.Request) (security.Identity, bool)
 	Limiter       *SlidingWindowLimiter
+	// Admission replaces the legacy Limiter with atomic per-tenant request,
+	// concurrency, token, and cost controls.
+	Admission *reliability.AdmissionController
+	// AdmissionEstimator reserves expected usage before invoking the model.
+	// When nil, CortexGo estimates input tokens and reserves no cost.
+	AdmissionEstimator func(model, input string) (tokens int, costUSD float64)
+	// AdmissionCost calculates actual cost from provider usage during settlement.
+	AdmissionCost func(model string, usage provider.Usage) float64
 	APIKeys       *security.APIKeyStore
 	JWT           *security.JWTVerifier
 	// AuthenticationMode controls the configured authenticators. Empty and
 	// "or" mean any authenticator may succeed; "single" requires exactly one.
 	AuthenticationMode string
+	CORS               CORSConfig
+	SecurityHeaders    SecurityHeadersConfig
 	Metrics            *Metrics
 	Logger             func(requestID, method, path string, status int, duration time.Duration)
 	ErrorLogger        func(requestID, method, path string, err error)
@@ -181,7 +193,7 @@ func (s *Server) Handler() http.Handler {
 			s.writeError(w, r, apperror.New("permission_denied", "permission denied", http.StatusForbidden))
 			return
 		}
-		if s.Limiter != nil {
+		if s.Admission == nil && s.Limiter != nil {
 			if ok, retry := s.Limiter.Allow(tenant.ID); !ok {
 				if retry < 0 {
 					retry = 0
@@ -194,8 +206,9 @@ func (s *Server) Handler() http.Handler {
 		r = r.WithContext(withTenant(r.Context(), tenant))
 		mux.ServeHTTP(w, r)
 	}))
+	base = corsMiddleware(s.CORS, base)
 	base = requestMiddleware(base)
-	base = corsMiddleware(base)
+	base = securityHeadersMiddleware(s.SecurityHeaders, base)
 	base = gzipMiddleware(base)
 	if s.Metrics != nil {
 		base = s.Metrics.middleware(base)
@@ -285,17 +298,79 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if tenant, ok := TenantFromContext(r.Context()); ok {
 		r = r.WithContext(tenantctx.WithID(r.Context(), tenant.ID))
 	}
+	permit, err := s.acquireAdmission(r, req)
+	if err != nil {
+		s.writeAdmissionError(w, r, err)
+		return
+	}
 	if req.Stream {
-		s.stream(w, r, req)
+		s.stream(w, r, req, permit)
 		return
 	}
 	result, err := s.Agent.ChatWithResult(r.Context(), req.SessionID, req.Input)
 	if err != nil {
+		_ = permit.Settle(0, 0)
 		s.writeError(w, r, err)
+		return
+	}
+	if err := s.settleAdmission(permit, req.Model, result); err != nil {
+		s.writeAdmissionError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, completionResponse(req.Model, result, req.Input))
 }
+
+func (s *Server) acquireAdmission(r *http.Request, req chatRequest) (*reliability.AdmissionPermit, error) {
+	if s.Admission == nil {
+		return nil, nil
+	}
+	tenantID := "default"
+	if tenant, ok := TenantFromContext(r.Context()); ok && tenant.ID != "" {
+		tenantID = tenant.ID
+	}
+	tokens, cost := 0, 0.0
+	if s.AdmissionEstimator != nil {
+		tokens, cost = s.AdmissionEstimator(req.Model, req.Input)
+	} else if req.Input != "" {
+		// This conservative dependency-free fallback estimates only input usage.
+		// Production deployments should reserve expected output via AdmissionEstimator.
+		tokens = (len([]rune(req.Input)) + 3) / 4
+	}
+	return s.Admission.Acquire(r.Context(), reliability.AdmissionRequest{
+		Tenant: tenantID, EstimatedTokens: tokens, EstimatedCostUSD: cost,
+	})
+}
+
+func (s *Server) settleAdmission(permit *reliability.AdmissionPermit, model string, result agent.ChatResult) error {
+	if permit == nil {
+		return nil
+	}
+	reservedTokens, reservedCost := permit.ReservedUsage()
+	tokens := result.Usage.TotalTokens
+	if tokens == 0 {
+		tokens = result.Usage.PromptTokens + result.Usage.CompletionTokens
+	}
+	if tokens == 0 {
+		tokens = reservedTokens
+	}
+	cost := reservedCost
+	if s.AdmissionCost != nil {
+		if model == "" {
+			model = result.Model
+		}
+		cost = s.AdmissionCost(model, result.Usage)
+	}
+	return permit.Settle(tokens, cost)
+}
+
+func (s *Server) writeAdmissionError(w http.ResponseWriter, r *http.Request, err error) {
+	var admissionErr *reliability.AdmissionError
+	if errors.As(err, &admissionErr) && admissionErr.RetryAfter > 0 {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(admissionErr.RetryAfter.Seconds())+1))
+	}
+	s.writeError(w, r, err)
+}
+
 func completionResponse(model string, result agent.ChatResult, input string) map[string]any {
 	if model == "" {
 		model = result.Model
@@ -305,9 +380,10 @@ func completionResponse(model string, result agent.ChatResult, input string) map
 	}
 	return map[string]any{"id": fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()), "object": "chat.completion", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "message": map[string]string{"role": "assistant", "content": result.Content}, "finish_reason": result.FinishReason}}, "usage": result.Usage}
 }
-func (s *Server) stream(w http.ResponseWriter, r *http.Request, req chatRequest) {
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, req chatRequest, permit *reliability.AdmissionPermit) {
 	fl, ok := w.(http.Flusher)
 	if !ok {
+		_ = permit.Settle(0, 0)
 		s.writeError(w, r, apperror.New("streaming_unsupported", "streaming unsupported", http.StatusInternalServerError))
 		return
 	}
@@ -328,13 +404,21 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req chatRequest)
 		fl.Flush()
 		return r.Context().Err()
 	}
-	_, err := s.Agent.ChatStreamWithResult(r.Context(), req.SessionID, req.Input, func(delta string) error {
+	result, err := s.Agent.ChatStreamWithResult(r.Context(), req.SessionID, req.Input, func(delta string) error {
 		return enc(map[string]any{"choices": []any{map[string]any{"delta": map[string]string{"content": delta}, "index": 0}}})
 	})
 	if err != nil {
+		_ = permit.Settle(0, 0)
 		if r.Context().Err() == nil {
 			public := apperror.From(err)
 			s.logInternalError(r, err, public.Status)
+			_ = enc(errorResponse{Error: errorBody{Code: public.Code, Message: public.Message}})
+		}
+		return
+	}
+	if err := s.settleAdmission(permit, req.Model, result); err != nil {
+		if r.Context().Err() == nil {
+			public := apperror.From(err)
 			_ = enc(errorResponse{Error: errorBody{Code: public.Code, Message: public.Message}})
 		}
 		return

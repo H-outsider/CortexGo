@@ -2,8 +2,12 @@ package knowledge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -15,7 +19,14 @@ type Document struct {
 	ID       string
 	Title    string
 	Content  string
+	Source   string
+	Pages    []DocumentPage
 	Metadata map[string]string
+}
+
+type DocumentPage struct {
+	Number  int    `json:"number"`
+	Content string `json:"content"`
 }
 
 type Chunk struct {
@@ -25,6 +36,8 @@ type Chunk struct {
 	Title      string
 	Text       string
 	Ordinal    int
+	Source     string
+	Page       int
 	Metadata   map[string]string
 }
 
@@ -37,7 +50,7 @@ func SplitDocument(document Document, options ChunkOptions) ([]Chunk, error) {
 	if strings.TrimSpace(document.ID) == "" {
 		return nil, fmt.Errorf("knowledge: document ID is required")
 	}
-	if strings.TrimSpace(document.Content) == "" {
+	if strings.TrimSpace(document.Content) == "" && len(document.Pages) == 0 {
 		return nil, fmt.Errorf("knowledge: document content is required")
 	}
 	max := options.MaxCharacters
@@ -48,30 +61,56 @@ func SplitDocument(document Document, options ChunkOptions) ([]Chunk, error) {
 	if overlap < 0 || overlap >= max {
 		return nil, fmt.Errorf("knowledge: overlap must be between 0 and max characters")
 	}
-	runes := []rune(strings.TrimSpace(document.Content))
-	chunks := make([]Chunk, 0, (len(runes)+max-1)/max)
-	for start, ordinal := 0, 0; start < len(runes); ordinal++ {
-		end := start + max
-		if end > len(runes) {
-			end = len(runes)
-		}
-		if end < len(runes) {
-			if boundary := findBoundary(runes, start, end); boundary > start {
-				end = boundary
+	source := document.Source
+	if source == "" {
+		source = document.Metadata["source"]
+	}
+	type pageContent struct {
+		number  int
+		content string
+	}
+	pages := make([]pageContent, 0, len(document.Pages))
+	if len(document.Pages) == 0 {
+		pages = append(pages, pageContent{content: document.Content})
+	} else {
+		for _, page := range document.Pages {
+			if strings.TrimSpace(page.Content) != "" {
+				pages = append(pages, pageContent{number: page.Number, content: page.Content})
 			}
 		}
-		text := strings.TrimSpace(string(runes[start:end]))
-		if text != "" {
-			chunks = append(chunks, Chunk{
-				ID: fmt.Sprintf("%s:%d", document.ID, ordinal), DocumentID: document.ID,
-				Title: document.Title, Text: text, Ordinal: ordinal,
-				Metadata: cloneMetadata(document.Metadata),
-			})
+	}
+	if len(pages) == 0 {
+		return nil, fmt.Errorf("knowledge: document content is required")
+	}
+	chunks := make([]Chunk, 0)
+	ordinal := 0
+	for _, page := range pages {
+		runes := []rune(strings.TrimSpace(page.content))
+		for start := 0; start < len(runes); {
+			end := start + max
+			if end > len(runes) {
+				end = len(runes)
+			}
+			if end < len(runes) {
+				if boundary := findBoundary(runes, start, end); boundary > start {
+					end = boundary
+				}
+			}
+			text := strings.TrimSpace(string(runes[start:end]))
+			if text != "" {
+				chunks = append(chunks, Chunk{
+					ID: fmt.Sprintf("%s:%d", document.ID, ordinal), DocumentID: document.ID,
+					Title: document.Title, Text: text, Ordinal: ordinal,
+					Source: source, Page: page.number,
+					Metadata: cloneMetadata(document.Metadata),
+				})
+				ordinal++
+			}
+			if end == len(runes) {
+				break
+			}
+			start = end - overlap
 		}
-		if end == len(runes) {
-			break
-		}
-		start = end - overlap
 	}
 	return chunks, nil
 }
@@ -86,13 +125,59 @@ func findBoundary(text []rune, start, end int) int {
 }
 
 type Result struct {
-	Chunk Chunk
-	Score float64
+	Chunk        Chunk
+	Citation     Citation
+	Score        float64
+	LexicalScore float64
+	VectorScore  float64
+	RerankScore  float64
+}
+
+type Citation struct {
+	ID           string `json:"citation_id"`
+	DocumentID   string `json:"document_id"`
+	Source       string `json:"source,omitempty"`
+	Page         int    `json:"page,omitempty"`
+	ChunkOrdinal int    `json:"chunk_ordinal"`
+}
+
+func CitationForChunk(chunk Chunk) Citation {
+	documentID := publicDocumentID(chunk)
+	source := chunk.Source
+	if source == "" {
+		source = chunk.Metadata["source"]
+	}
+	page := chunk.Page
+	if page == 0 {
+		if parsed, err := strconv.Atoi(chunk.Metadata["page"]); err == nil {
+			page = parsed
+		}
+	}
+	identity := fmt.Sprintf("%s\x00%s\x00%d\x00%d", chunk.TenantID, documentID, page, chunk.Ordinal)
+	digest := sha256.Sum256([]byte(identity))
+	return Citation{
+		ID: "cit_" + hex.EncodeToString(digest[:16]), DocumentID: documentID,
+		Source: source, Page: page, ChunkOrdinal: chunk.Ordinal,
+	}
+}
+
+func publicDocumentID(chunk Chunk) string {
+	prefix := chunk.TenantID + "\x00"
+	if chunk.TenantID != "" && strings.HasPrefix(chunk.DocumentID, prefix) {
+		return strings.TrimPrefix(chunk.DocumentID, prefix)
+	}
+	return chunk.DocumentID
 }
 
 type Index interface {
 	Add(ctx context.Context, document Document) error
 	Search(ctx context.Context, query string, limit int) ([]Result, error)
+}
+
+// ChunkIndex accepts already-split chunks. It is used by asynchronous import
+// pipelines to avoid splitting a large document again during indexing.
+type ChunkIndex interface {
+	UpsertChunks(context.Context, []Chunk) error
 }
 
 // MetadataFilter matches chunks whose metadata contains all requested values.
@@ -107,12 +192,33 @@ type DocumentRemover interface {
 }
 
 type InMemoryIndex struct {
-	mu     sync.RWMutex
-	chunks map[string]Chunk
+	mu      sync.RWMutex
+	chunks  map[string]Chunk
+	options BM25Options
 }
 
 func NewInMemoryIndex() *InMemoryIndex {
-	return &InMemoryIndex{chunks: make(map[string]Chunk)}
+	return &InMemoryIndex{chunks: make(map[string]Chunk), options: DefaultBM25Options()}
+}
+
+// BM25Options controls BM25F scoring across content, title, and metadata.
+type BM25Options struct {
+	K1             float64
+	B              float64
+	ContentWeight  float64
+	TitleWeight    float64
+	MetadataWeight float64
+}
+
+func DefaultBM25Options() BM25Options {
+	return BM25Options{K1: 1.2, B: 0.75, ContentWeight: 1, TitleWeight: 2, MetadataWeight: 1.25}
+}
+
+func NewInMemoryIndexWithOptions(options BM25Options) (*InMemoryIndex, error) {
+	if err := validateBM25Options(options); err != nil {
+		return nil, err
+	}
+	return &InMemoryIndex{chunks: make(map[string]Chunk), options: options}, nil
 }
 
 func (i *InMemoryIndex) Add(ctx context.Context, document Document) error {
@@ -121,6 +227,13 @@ func (i *InMemoryIndex) Add(ctx context.Context, document Document) error {
 	}
 	chunks, err := SplitDocument(document, ChunkOptions{})
 	if err != nil {
+		return err
+	}
+	return i.UpsertChunks(ctx, chunks)
+}
+
+func (i *InMemoryIndex) UpsertChunks(ctx context.Context, chunks []Chunk) error {
+	if err := contextError(ctx); err != nil {
 		return err
 	}
 	i.mu.Lock()
@@ -164,7 +277,7 @@ func (i *InMemoryIndex) SearchWithFilter(ctx context.Context, query string, limi
 		limit = 10
 	}
 	i.mu.RLock()
-	results := make([]Result, 0, len(i.chunks))
+	candidates := make([]Chunk, 0, len(i.chunks))
 	for _, chunk := range i.chunks {
 		if tenantID := tenant.ID(ctx); chunk.TenantID != tenantID {
 			continue
@@ -172,12 +285,18 @@ func (i *InMemoryIndex) SearchWithFilter(ctx context.Context, query string, limi
 		if !matchesMetadata(chunk.Metadata, filter) {
 			continue
 		}
-		score := scoreChunk(terms, chunk.Text)
+		candidates = append(candidates, cloneChunk(chunk))
+	}
+	options := i.options
+	i.mu.RUnlock()
+	corpus := newBM25Corpus(candidates)
+	results := make([]Result, 0, len(candidates))
+	for _, chunk := range candidates {
+		score := corpus.score(uniqueTerms(terms), chunk, options)
 		if score > 0 {
-			results = append(results, Result{Chunk: cloneChunk(chunk), Score: score})
+			results = append(results, Result{Chunk: chunk, Citation: CitationForChunk(chunk), Score: score, LexicalScore: score})
 		}
 	}
-	i.mu.RUnlock()
 	sort.Slice(results, func(a, b int) bool {
 		if results[a].Score == results[b].Score {
 			return results[a].Chunk.ID < results[b].Chunk.ID
@@ -262,21 +381,128 @@ func tokenize(text string) []string {
 	return tokens
 }
 
-func scoreChunk(terms []string, text string) float64 {
-	tokens := tokenize(text)
+type bm25Document struct {
+	content  map[string]int
+	title    map[string]int
+	metadata map[string]int
+	lengths  [3]int
+}
+
+type bm25Corpus struct {
+	documents map[string]bm25Document
+	df        map[string]int
+	average   [3]float64
+	size      int
+}
+
+func newBM25Corpus(chunks []Chunk) bm25Corpus {
+	corpus := bm25Corpus{documents: make(map[string]bm25Document, len(chunks)), df: make(map[string]int), size: len(chunks)}
+	for _, chunk := range chunks {
+		fields := [][]string{tokenize(chunk.Text), tokenize(chunk.Title), metadataTokens(chunk.Metadata)}
+		document := bm25Document{}
+		document.content = tokenCounts(fields[0])
+		document.title = tokenCounts(fields[1])
+		document.metadata = tokenCounts(fields[2])
+		seen := make(map[string]struct{})
+		for field, tokens := range fields {
+			document.lengths[field] = len(tokens)
+			corpus.average[field] += float64(len(tokens))
+			for _, token := range tokens {
+				seen[token] = struct{}{}
+			}
+		}
+		for token := range seen {
+			corpus.df[token]++
+		}
+		corpus.documents[chunk.ID] = document
+	}
+	if corpus.size > 0 {
+		for field := range corpus.average {
+			corpus.average[field] /= float64(corpus.size)
+		}
+	}
+	return corpus
+}
+
+func (c bm25Corpus) score(terms []string, chunk Chunk, options BM25Options) float64 {
+	document, ok := c.documents[chunk.ID]
+	if !ok || c.size == 0 {
+		return 0
+	}
+	fields := []map[string]int{document.content, document.title, document.metadata}
+	weights := []float64{options.ContentWeight, options.TitleWeight, options.MetadataWeight}
+	var score float64
+	for _, term := range terms {
+		df := c.df[term]
+		if df == 0 {
+			continue
+		}
+		var weightedTF float64
+		for field, counts := range fields {
+			frequency := float64(counts[term])
+			if frequency == 0 || weights[field] == 0 {
+				continue
+			}
+			averageLength := c.average[field]
+			lengthRatio := 1.0
+			if averageLength > 0 {
+				lengthRatio = float64(document.lengths[field]) / averageLength
+			}
+			weightedTF += weights[field] * frequency / (1 - options.B + options.B*lengthRatio)
+		}
+		if weightedTF == 0 {
+			continue
+		}
+		idf := math.Log(1 + (float64(c.size-df)+0.5)/(float64(df)+0.5))
+		score += idf * ((options.K1 + 1) * weightedTF) / (options.K1 + weightedTF)
+	}
+	return score
+}
+
+func validateBM25Options(options BM25Options) error {
+	if options.K1 <= 0 {
+		return fmt.Errorf("knowledge: BM25 K1 must be positive")
+	}
+	if options.B < 0 || options.B > 1 {
+		return fmt.Errorf("knowledge: BM25 B must be between 0 and 1")
+	}
+	if options.ContentWeight < 0 || options.TitleWeight < 0 || options.MetadataWeight < 0 {
+		return fmt.Errorf("knowledge: BM25 field weights cannot be negative")
+	}
+	if options.ContentWeight+options.TitleWeight+options.MetadataWeight == 0 {
+		return fmt.Errorf("knowledge: at least one BM25 field weight must be positive")
+	}
+	return nil
+}
+
+func tokenCounts(tokens []string) map[string]int {
 	counts := make(map[string]int, len(tokens))
 	for _, token := range tokens {
 		counts[token]++
 	}
-	var score float64
+	return counts
+}
+
+func uniqueTerms(terms []string) []string {
+	seen := make(map[string]struct{}, len(terms))
+	unique := make([]string, 0, len(terms))
 	for _, term := range terms {
-		if counts[term] > 0 {
-			tf := float64(counts[term])
-			// BM25-style term-frequency saturation (IDF is unavailable in the in-memory index).
-			score += (tf * 2.2) / (tf + 1.2)
+		if _, exists := seen[term]; exists {
+			continue
 		}
+		seen[term] = struct{}{}
+		unique = append(unique, term)
 	}
-	return score
+	return unique
+}
+
+func metadataTokens(metadata map[string]string) []string {
+	var tokens []string
+	for key, value := range metadata {
+		tokens = append(tokens, tokenize(key)...)
+		tokens = append(tokens, tokenize(value)...)
+	}
+	return tokens
 }
 
 func contextError(ctx context.Context) error {

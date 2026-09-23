@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -38,6 +39,8 @@ func main() {
 	embeddingModel := flags.String("embedding-model", envDefault("CORTEXGO_EMBEDDING_MODEL", ""), "embedding model for knowledge commands")
 	knowledgeFile := flags.String("knowledge-file", "", "ingest a text file into an in-memory knowledge index")
 	knowledgeQuery := flags.String("knowledge-query", "", "query the ingested knowledge file and exit")
+	knowledgeEval := flags.String("knowledge-eval", "", "evaluate the knowledge index with a JSON or JSONL relevance set")
+	evaluationK := flags.Int("eval-k", envInt("CORTEXGO_EVAL_K", 5), "retrieval cutoff used by knowledge evaluation")
 	knowledgeIndex := flags.String("knowledge-index", envDefault("CORTEXGO_KNOWLEDGE_INDEX", ".cortexgo-knowledge.json"), "persistent knowledge index path")
 	memoryFile := flags.String("memory-file", envDefault("CORTEXGO_MEMORY_FILE", ""), "persist conversation memory to a JSON file")
 	if err := flags.Parse(os.Args[1:]); err != nil {
@@ -62,7 +65,7 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	if *knowledgeFile != "" || *knowledgeQuery != "" {
+	if *knowledgeFile != "" || *knowledgeQuery != "" || *knowledgeEval != "" {
 		if *providerName != "openai" {
 			log.Fatal("knowledge commands require -provider=openai")
 		}
@@ -86,8 +89,26 @@ func main() {
 				log.Fatal(searchErr)
 			}
 			for _, result := range results {
-				fmt.Printf("[%s score=%.3f] %s\n", result.Chunk.ID, result.Score, result.Chunk.Text)
+				fmt.Printf("[%s source=%s page=%d chunk=%d score=%.3f] %s\n",
+					result.Citation.ID, result.Citation.Source, result.Citation.Page,
+					result.Citation.ChunkOrdinal, result.Score, result.Chunk.Text)
 			}
+			return
+		}
+		if strings.TrimSpace(*knowledgeEval) != "" {
+			cases, loadErr := knowledge.LoadEvaluationSet(*knowledgeEval)
+			if loadErr != nil {
+				log.Fatal(loadErr)
+			}
+			report, evaluationErr := knowledge.Evaluate(ctx, index, cases, *evaluationK)
+			if evaluationErr != nil {
+				log.Fatal(evaluationErr)
+			}
+			encoded, encodeErr := json.MarshalIndent(report, "", "  ")
+			if encodeErr != nil {
+				log.Fatal(encodeErr)
+			}
+			fmt.Println(string(encoded))
 			return
 		}
 		if *enableTools {

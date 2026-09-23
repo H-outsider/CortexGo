@@ -100,17 +100,138 @@ func requestMiddleware(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey, id)))
 	})
 }
-func corsMiddleware(next http.Handler) http.Handler {
+
+type CORSConfig struct {
+	AllowedOrigins   []string
+	AllowedMethods   []string
+	AllowedHeaders   []string
+	AllowCredentials bool
+	MaxAge           time.Duration
+}
+
+type SecurityHeadersConfig struct {
+	ContentSecurityPolicy string
+	ReferrerPolicy        string
+	PermissionsPolicy     string
+	FrameOptions          string
+	HSTS                  string
+	Disable               bool
+}
+
+func corsMiddleware(config CORSConfig, next http.Handler) http.Handler {
+	methods := config.AllowedMethods
+	if len(methods) == 0 {
+		methods = []string{http.MethodGet, http.MethodPost, http.MethodOptions}
+	}
+	headers := config.AllowedHeaders
+	if len(headers) == 0 {
+		headers = []string{"Authorization", "Content-Type", "X-API-Key", "X-Tenant-ID", "X-Request-ID"}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Tenant-ID, X-Request-ID")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		if r.Method == http.MethodOptions {
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		allowedOrigin, wildcard := matchOrigin(origin, config.AllowedOrigins, config.AllowCredentials)
+		if !allowedOrigin {
+			http.Error(w, "origin is not allowed", http.StatusForbidden)
+			return
+		}
+		w.Header().Add("Vary", "Origin")
+		if wildcard {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+		}
+		if config.AllowCredentials {
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			requestedMethod := strings.TrimSpace(r.Header.Get("Access-Control-Request-Method"))
+			if !containsFold(methods, requestedMethod) || !requestedHeadersAllowed(r.Header.Get("Access-Control-Request-Headers"), headers) {
+				http.Error(w, "CORS preflight is not allowed", http.StatusForbidden)
+				return
+			}
+			w.Header().Add("Vary", "Access-Control-Request-Method")
+			w.Header().Add("Vary", "Access-Control-Request-Headers")
+			w.Header().Set("Access-Control-Allow-Headers", strings.Join(headers, ", "))
+			w.Header().Set("Access-Control-Allow-Methods", strings.Join(methods, ", "))
+			if config.MaxAge > 0 {
+				w.Header().Set("Access-Control-Max-Age", fmt.Sprintf("%d", int(config.MaxAge.Seconds())))
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func securityHeadersMiddleware(config SecurityHeadersConfig, next http.Handler) http.Handler {
+	if config.Disable {
+		return next
+	}
+	csp := config.ContentSecurityPolicy
+	if csp == "" {
+		csp = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+	}
+	referrer := config.ReferrerPolicy
+	if referrer == "" {
+		referrer = "no-referrer"
+	}
+	permissions := config.PermissionsPolicy
+	if permissions == "" {
+		permissions = "camera=(), microphone=(), geolocation=()"
+	}
+	frameOptions := config.FrameOptions
+	if frameOptions == "" {
+		frameOptions = "DENY"
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", csp)
+		w.Header().Set("Referrer-Policy", referrer)
+		w.Header().Set("Permissions-Policy", permissions)
+		w.Header().Set("X-Frame-Options", frameOptions)
+		if config.HSTS != "" && r.TLS != nil {
+			w.Header().Set("Strict-Transport-Security", config.HSTS)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func matchOrigin(origin string, allowed []string, credentials bool) (bool, bool) {
+	for _, candidate := range allowed {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "*" && !credentials {
+			return true, true
+		}
+		if candidate == origin {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+func containsFold(values []string, target string) bool {
+	for _, value := range values {
+		if strings.EqualFold(strings.TrimSpace(value), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func requestedHeadersAllowed(requested string, allowed []string) bool {
+	if strings.TrimSpace(requested) == "" {
+		return true
+	}
+	for _, header := range strings.Split(requested, ",") {
+		if !containsFold(allowed, strings.TrimSpace(header)) {
+			return false
+		}
+	}
+	return true
 }
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

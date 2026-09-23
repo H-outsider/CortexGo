@@ -119,3 +119,12 @@ func (p OpenAICompatible) Embed(ctx context.Context, texts []string) ([][]float6
 		return vectors, nil
 	}
 }
+
+// EmbeddingModelName identifies the exact model used by vector indexes. It is
+// consumed structurally by knowledge.EmbeddingModelDescriptor.
+func (p OpenAICompatible) EmbeddingModelName() string {
+	if p.EmbeddingModel != "" {
+		return p.EmbeddingModel
+	}
+	return p.Model
+}

@@ -1,0 +1,2 @@
+{"id":"retry-policy","query":"How does CortexGo retry provider requests?","relevant_document_ids":["docs/reliability.md"]}
+{"id":"session-isolation","query":"How are tenant sessions isolated?","relevant_document_ids":["docs/sessions.md"],"metadata":{"language":"en"}}

@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -43,6 +44,12 @@ func TestMilvusVectorStoreAdapter(t *testing.T) {
 	c := Chunk{ID: "d:0", DocumentID: "d", Text: "x", Metadata: map[string]string{"tenant": "a"}}
 	if err := s.Upsert(context.Background(), []Chunk{c}, [][]float64{{1, 0}}); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.Upsert(context.Background(), []Chunk{c}, [][]float64{{1, 0, 0}}); !errors.Is(err, ErrVectorDimensionMismatch) {
+		t.Fatalf("dimension mismatch error=%v", err)
+	}
+	if _, err := s.SearchVector(context.Background(), []float64{1, 0, 0}, 5); !errors.Is(err, ErrVectorDimensionMismatch) {
+		t.Fatalf("search dimension mismatch error=%v", err)
 	}
 	r, err := s.SearchVectorWithFilter(context.Background(), []float64{1, 0}, 5, MetadataFilter{"tenant": "a"})
 	if err != nil || len(r) != 1 {
