@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/cortexgo/cortexgo/internal/tenant"
 )
 
 type MilvusHit struct {
@@ -57,7 +59,7 @@ func (s *MilvusVectorStore) Upsert(ctx context.Context, chunks []Chunk, vectors 
 	}
 	previous := s.metadata
 	s.initializeMetadataLocked(dimension)
-	if err := s.client.Upsert(ctx, s.collection, chunks, vectors); err != nil {
+	if err := s.client.Upsert(ctx, s.collection, scopeExternalChunks(ctx, chunks), vectors); err != nil {
 		s.metadata = previous
 		return err
 	}
@@ -80,15 +82,7 @@ func (s *MilvusVectorStore) SearchVectorWithFilter(ctx context.Context, vector [
 	if err != nil {
 		return nil, err
 	}
-	out := make([]VectorResult, len(hits))
-	for i, h := range hits {
-		chunk := Chunk{
-			ID: h.ID, DocumentID: h.DocumentID, TenantID: h.TenantID, Text: h.Text, Title: h.Title,
-			Source: h.Source, Page: h.Page, Ordinal: h.Ordinal, Metadata: cloneMetadata(h.Metadata),
-		}
-		out[i] = VectorResult{Chunk: chunk, Citation: CitationForChunk(chunk), Score: h.Score}
-	}
-	return out, nil
+	return externalHitsToResults(ctx, hits), nil
 }
 
 func (s *MilvusVectorStore) VectorMetadata() VectorIndexMetadata {
@@ -100,32 +94,15 @@ func (s *MilvusVectorStore) VectorMetadata() VectorIndexMetadata {
 func (s *MilvusVectorStore) ConfigureEmbeddingModel(model string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := validateEmbeddingModel(s.metadata.EmbeddingModel, model); err != nil {
-		return err
-	}
-	if model != "" && s.metadata.EmbeddingModel == "" {
-		s.metadata.EmbeddingModel = model
-		s.initializeMetadataLocked(s.metadata.Dimension)
-	}
-	return nil
+	_, err := configureEmbeddingModel(&s.metadata, s.now, model)
+	return err
 }
 
 func (s *MilvusVectorStore) initializeMetadataLocked(dimension int) {
-	now := time.Now().UTC()
-	if s.now != nil {
-		now = s.now().UTC()
-	}
-	if s.metadata.FormatVersion == 0 {
-		s.metadata.FormatVersion = 1
-		s.metadata.CreatedAt = now
-	}
-	if dimension > 0 {
-		s.metadata.Dimension = dimension
-	}
-	s.metadata.UpdatedAt = now
+	touchVectorMetadata(&s.metadata, s.now, dimension)
 }
 func (s *MilvusVectorStore) RemoveDocument(ctx context.Context, documentID string) error {
-	return s.client.Delete(ctx, s.collection, documentID)
+	return s.client.Delete(ctx, s.collection, tenant.ScopeID(ctx, documentID))
 }
 func (s *MilvusVectorStore) Count(contexts ...context.Context) int {
 	ctx := context.Background()

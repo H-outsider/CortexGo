@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"reflect"
-	"sort"
 	"sync"
 	"time"
 
@@ -52,6 +50,7 @@ type VectorDimensionError struct {
 func (e *VectorDimensionError) Error() string {
 	return fmt.Sprintf("knowledge: vector dimension mismatch at index %d: expected %d, got %d", e.Index, e.Expected, e.Actual)
 }
+
 func (e *VectorDimensionError) Unwrap() error { return ErrVectorDimensionMismatch }
 
 type EmbeddingModelError struct {
@@ -62,6 +61,7 @@ type EmbeddingModelError struct {
 func (e *EmbeddingModelError) Error() string {
 	return fmt.Sprintf("knowledge: embedding model mismatch: expected %q, got %q", e.Expected, e.Actual)
 }
+
 func (e *EmbeddingModelError) Unwrap() error { return ErrEmbeddingModelMismatch }
 
 type VectorResult struct {
@@ -94,6 +94,40 @@ type InMemoryVectorIndex struct {
 type vectorEntry struct {
 	chunk  Chunk
 	vector []float64
+	norm   float64
+}
+
+// newVectorEntry copies chunk and vector and caches the vector norm so
+// searches compute only one dot product per entry.
+func newVectorEntry(chunk Chunk, vector []float64) vectorEntry {
+	vector = append([]float64(nil), vector...)
+	return vectorEntry{chunk: cloneChunk(chunk), vector: vector, norm: norm(vector)}
+}
+
+// searchVectorEntries ranks the entries visible to the tenant in ctx by
+// cosine similarity. Callers must hold the lock protecting entries and must
+// have validated the query dimension.
+func searchVectorEntries(ctx context.Context, entries map[string]vectorEntry, query []float64, limit int, filter MetadataFilter) []VectorResult {
+	tenantID := tenant.ID(ctx)
+	queryNorm := norm(query)
+	scored := make([]scoredItem[struct{}], 0, len(entries))
+	for _, entry := range entries {
+		if entry.chunk.TenantID != tenantID || !matchesMetadata(entry.chunk.Metadata, filter) {
+			continue
+		}
+		var score float64
+		if queryNorm != 0 && entry.norm != 0 {
+			score = dot(query, entry.vector) / (queryNorm * entry.norm)
+		}
+		scored = append(scored, scoredItem[struct{}]{score: score, id: entry.chunk.ID})
+	}
+	scored = topScored(scored, limit)
+	results := make([]VectorResult, len(scored))
+	for n, item := range scored {
+		chunk := cloneChunk(entries[item.id].chunk)
+		results[n] = VectorResult{Chunk: chunk, Citation: CitationForChunk(chunk), Score: item.score}
+	}
+	return results
 }
 
 func NewInMemoryVectorIndex() *InMemoryVectorIndex {
@@ -116,7 +150,7 @@ func (i *InMemoryVectorIndex) Upsert(ctx context.Context, chunks []Chunk, vector
 	i.initializeMetadataLocked(dimension)
 	for n, chunk := range chunks {
 		chunk = scopeChunk(ctx, chunk)
-		i.entries[chunk.ID] = vectorEntry{chunk: cloneChunk(chunk), vector: append([]float64(nil), vectors[n]...)}
+		i.entries[chunk.ID] = newVectorEntry(chunk, vectors[n])
 	}
 	return nil
 }
@@ -141,27 +175,8 @@ func (i *InMemoryVectorIndex) SearchVectorWithFilter(ctx context.Context, vector
 		i.mu.RUnlock()
 		return nil, &VectorDimensionError{Expected: expected, Actual: len(vector), Index: -1}
 	}
-	results := make([]VectorResult, 0, len(i.entries))
-	for _, entry := range i.entries {
-		if entry.chunk.TenantID != tenant.ID(ctx) {
-			continue
-		}
-		if !matchesMetadata(entry.chunk.Metadata, filter) {
-			continue
-		}
-		chunk := cloneChunk(entry.chunk)
-		results = append(results, VectorResult{Chunk: chunk, Citation: CitationForChunk(chunk), Score: cosine(vector, entry.vector)})
-	}
+	results := searchVectorEntries(ctx, i.entries, vector, limit, filter)
 	i.mu.RUnlock()
-	sort.Slice(results, func(a, b int) bool {
-		if results[a].Score == results[b].Score {
-			return results[a].Chunk.ID < results[b].Chunk.ID
-		}
-		return results[a].Score > results[b].Score
-	})
-	if len(results) > limit {
-		results = results[:limit]
-	}
 	return results, nil
 }
 
@@ -174,29 +189,12 @@ func (i *InMemoryVectorIndex) VectorMetadata() VectorIndexMetadata {
 func (i *InMemoryVectorIndex) ConfigureEmbeddingModel(model string) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if err := validateEmbeddingModel(i.metadata.EmbeddingModel, model); err != nil {
-		return err
-	}
-	if model != "" && i.metadata.EmbeddingModel == "" {
-		i.metadata.EmbeddingModel = model
-		i.initializeMetadataLocked(i.metadata.Dimension)
-	}
-	return nil
+	_, err := configureEmbeddingModel(&i.metadata, i.now, model)
+	return err
 }
 
 func (i *InMemoryVectorIndex) initializeMetadataLocked(dimension int) {
-	now := time.Now().UTC()
-	if i.now != nil {
-		now = i.now().UTC()
-	}
-	if i.metadata.FormatVersion == 0 {
-		i.metadata.FormatVersion = 1
-		i.metadata.CreatedAt = now
-	}
-	if dimension > 0 {
-		i.metadata.Dimension = dimension
-	}
-	i.metadata.UpdatedAt = now
+	touchVectorMetadata(&i.metadata, i.now, dimension)
 }
 
 func (i *InMemoryVectorIndex) RemoveDocument(ctx context.Context, documentID string) error {
@@ -219,263 +217,36 @@ func (i *InMemoryVectorIndex) Count(_ ...context.Context) int {
 	return len(i.entries)
 }
 
-type HybridIndex struct {
-	lexical             *InMemoryIndex
-	vector              VectorIndex
-	embedder            EmbeddingModel
-	alpha               float64
-	reranker            Reranker
-	candidateMultiplier int
+// touchVectorMetadata stamps metadata after a write: it initializes the
+// format version and creation time on first use, records the dimension once
+// known, and bumps UpdatedAt.
+func touchVectorMetadata(metadata *VectorIndexMetadata, clock func() time.Time, dimension int) {
+	now := time.Now().UTC()
+	if clock != nil {
+		now = clock().UTC()
+	}
+	if metadata.FormatVersion == 0 {
+		metadata.FormatVersion = 1
+		metadata.CreatedAt = now
+	}
+	if dimension > 0 {
+		metadata.Dimension = dimension
+	}
+	metadata.UpdatedAt = now
 }
 
-// RerankCandidate exposes the first-stage scores to a reranker.
-type RerankCandidate struct {
-	Chunk        Chunk
-	LexicalScore float64
-	VectorScore  float64
-	HybridScore  float64
-}
-
-// Reranker returns one score for each candidate, preserving candidate order.
-// A higher score ranks first.
-type Reranker interface {
-	Rerank(ctx context.Context, query string, candidates []RerankCandidate) ([]float64, error)
-}
-
-type HybridOption func(*hybridConfig) error
-
-type hybridConfig struct {
-	lexicalOptions      BM25Options
-	reranker            Reranker
-	candidateMultiplier int
-}
-
-func WithBM25Options(options BM25Options) HybridOption {
-	return func(config *hybridConfig) error {
-		if err := validateBM25Options(options); err != nil {
-			return err
-		}
-		config.lexicalOptions = options
-		return nil
+// configureEmbeddingModel records model on first use and rejects a different
+// model afterwards. It reports whether metadata changed.
+func configureEmbeddingModel(metadata *VectorIndexMetadata, clock func() time.Time, model string) (bool, error) {
+	if err := validateEmbeddingModel(metadata.EmbeddingModel, model); err != nil {
+		return false, err
 	}
-}
-
-func WithReranker(reranker Reranker) HybridOption {
-	return func(config *hybridConfig) error {
-		if reranker == nil {
-			return fmt.Errorf("knowledge: reranker is required")
-		}
-		config.reranker = reranker
-		return nil
+	if model == "" || metadata.EmbeddingModel != "" {
+		return false, nil
 	}
-}
-
-func WithHybridCandidateMultiplier(multiplier int) HybridOption {
-	return func(config *hybridConfig) error {
-		if multiplier < 1 {
-			return fmt.Errorf("knowledge: hybrid candidate multiplier must be at least 1")
-		}
-		config.candidateMultiplier = multiplier
-		return nil
-	}
-}
-
-func NewHybridIndex(embedder EmbeddingModel, alpha float64, options ...HybridOption) (*HybridIndex, error) {
-	return newHybridIndex(embedder, NewInMemoryVectorIndex(), alpha, options...)
-}
-
-// NewHybridIndexWithVectorDatabase builds hybrid search on a production vector
-// store such as MilvusVectorStore or PGVectorStore. Model metadata is checked
-// before the index is returned.
-func NewHybridIndexWithVectorDatabase(embedder EmbeddingModel, vector VectorDatabase, alpha float64, options ...HybridOption) (*HybridIndex, error) {
-	if vector == nil {
-		return nil, fmt.Errorf("knowledge: vector database is required")
-	}
-	return newHybridIndex(embedder, vector, alpha, options...)
-}
-
-func newHybridIndex(embedder EmbeddingModel, vector VectorIndex, alpha float64, options ...HybridOption) (*HybridIndex, error) {
-	if embedder == nil {
-		return nil, fmt.Errorf("knowledge: embedding model is required")
-	}
-	if alpha < 0 || alpha > 1 {
-		return nil, fmt.Errorf("knowledge: alpha must be between 0 and 1")
-	}
-	config := hybridConfig{lexicalOptions: DefaultBM25Options(), candidateMultiplier: 4}
-	for _, option := range options {
-		if option == nil {
-			continue
-		}
-		if err := option(&config); err != nil {
-			return nil, err
-		}
-	}
-	if err := configureVectorIndex(vector, embedder); err != nil {
-		return nil, err
-	}
-	lexical, err := NewInMemoryIndexWithOptions(config.lexicalOptions)
-	if err != nil {
-		return nil, err
-	}
-	return &HybridIndex{
-		lexical: lexical, vector: vector, embedder: embedder, alpha: alpha,
-		reranker: config.reranker, candidateMultiplier: config.candidateMultiplier,
-	}, nil
-}
-
-func (i *HybridIndex) Add(ctx context.Context, document Document) error {
-	if err := i.RemoveDocument(ctx, document.ID); err != nil {
-		return err
-	}
-	chunks, err := SplitDocument(document, ChunkOptions{})
-	if err != nil {
-		return err
-	}
-	texts := make([]string, len(chunks))
-	for n := range chunks {
-		texts[n] = chunks[n].Text
-	}
-	vectors, err := i.embedder.Embed(ctx, texts)
-	if err != nil {
-		return fmt.Errorf("knowledge: embed document %q: %w", document.ID, err)
-	}
-	if err := i.vector.Upsert(ctx, chunks, vectors); err != nil {
-		return err
-	}
-	return i.lexical.Add(ctx, document)
-}
-
-func (i *HybridIndex) RemoveDocument(ctx context.Context, documentID string) error {
-	if err := contextError(ctx); err != nil {
-		return err
-	}
-	if remover, ok := i.vector.(DocumentRemover); ok {
-		if err := remover.RemoveDocument(ctx, documentID); err != nil {
-			return err
-		}
-	}
-	return i.lexical.RemoveDocument(ctx, documentID)
-}
-
-func (i *HybridIndex) Search(ctx context.Context, query string, limit int) ([]Result, error) {
-	return i.SearchWithFilter(ctx, query, limit, nil)
-}
-
-func (i *HybridIndex) SearchWithFilter(ctx context.Context, query string, limit int, filter MetadataFilter) ([]Result, error) {
-	queries, err := i.embedder.Embed(ctx, []string{query})
-	if err != nil {
-		return nil, fmt.Errorf("knowledge: embed query: %w", err)
-	}
-	if len(queries) != 1 {
-		return nil, fmt.Errorf("knowledge: embedding model returned %d query vectors", len(queries))
-	}
-	if limit <= 0 {
-		limit = 10
-	}
-	candidateLimit := limit * i.candidateMultiplier
-	if candidateLimit < limit {
-		candidateLimit = limit
-	}
-	lexical, err := i.lexical.SearchWithFilter(ctx, query, candidateLimit, filter)
-	if err != nil {
-		return nil, err
-	}
-	var vector []VectorResult
-	if database, ok := i.vector.(interface {
-		SearchVectorWithFilter(context.Context, []float64, int, MetadataFilter) ([]VectorResult, error)
-	}); ok {
-		vector, err = database.SearchVectorWithFilter(ctx, queries[0], candidateLimit, filter)
-	} else {
-		vector, err = i.vector.SearchVector(ctx, queries[0], candidateLimit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	resultsByID := make(map[string]Result)
-	vectorMatches := make(map[string]struct{})
-	for _, result := range lexical {
-		combined := resultsByID[result.Chunk.ID]
-		combined.Chunk = result.Chunk
-		combined.LexicalScore = result.Score
-		resultsByID[result.Chunk.ID] = combined
-	}
-	for _, result := range vector {
-		if !matchesMetadata(result.Chunk.Metadata, filter) {
-			continue
-		}
-		combined := resultsByID[result.Chunk.ID]
-		combined.Chunk = result.Chunk
-		combined.VectorScore = result.Score
-		resultsByID[result.Chunk.ID] = combined
-		vectorMatches[result.Chunk.ID] = struct{}{}
-	}
-	results := make([]Result, 0, len(resultsByID))
-	for id, result := range resultsByID {
-		result.Citation = CitationForChunk(result.Chunk)
-		result.Score = (1 - i.alpha) * normalizeScore(result.LexicalScore)
-		if _, matched := vectorMatches[id]; matched {
-			result.Score += i.alpha * normalizeVectorScore(result.VectorScore)
-		}
-		results = append(results, result)
-	}
-	sortResults(results)
-	if i.reranker != nil && len(results) > 0 {
-		candidates := make([]RerankCandidate, len(results))
-		for index, result := range results {
-			candidates[index] = RerankCandidate{
-				Chunk: cloneChunk(result.Chunk), LexicalScore: result.LexicalScore,
-				VectorScore: result.VectorScore, HybridScore: result.Score,
-			}
-		}
-		rerankScores, err := i.reranker.Rerank(ctx, query, candidates)
-		if err != nil {
-			return nil, fmt.Errorf("knowledge: rerank results: %w", err)
-		}
-		if len(rerankScores) != len(results) {
-			return nil, fmt.Errorf("knowledge: reranker returned %d scores for %d candidates", len(rerankScores), len(results))
-		}
-		for index, score := range rerankScores {
-			if math.IsNaN(score) || math.IsInf(score, 0) {
-				return nil, fmt.Errorf("knowledge: reranker returned invalid score at index %d", index)
-			}
-			results[index].RerankScore = score
-			results[index].Score = score
-		}
-		sortResults(results)
-	}
-	if len(results) > limit {
-		results = results[:limit]
-	}
-	return results, nil
-}
-
-func sortResults(results []Result) {
-	sort.Slice(results, func(a, b int) bool {
-		if results[a].Score == results[b].Score {
-			return results[a].Chunk.ID < results[b].Chunk.ID
-		}
-		return results[a].Score > results[b].Score
-	})
-}
-
-func embeddingModelName(embedder EmbeddingModel) string {
-	if descriptor, ok := embedder.(EmbeddingModelDescriptor); ok {
-		if name := descriptor.EmbeddingModelName(); name != "" {
-			return name
-		}
-	}
-	if embedder == nil {
-		return ""
-	}
-	return reflect.TypeOf(embedder).String()
-}
-
-func configureVectorIndex(index VectorIndex, embedder EmbeddingModel) error {
-	metadataIndex, ok := index.(VectorMetadataIndex)
-	if !ok {
-		return nil
-	}
-	return metadataIndex.ConfigureEmbeddingModel(embeddingModelName(embedder))
+	metadata.EmbeddingModel = model
+	touchVectorMetadata(metadata, clock, metadata.Dimension)
+	return true, nil
 }
 
 func validateEmbeddingModel(expected, actual string) error {
@@ -509,31 +280,11 @@ func norm(vector []float64) float64 {
 	return math.Sqrt(sum)
 }
 
-func cosine(left, right []float64) float64 {
-	leftNorm, rightNorm := norm(left), norm(right)
-	if leftNorm == 0 || rightNorm == 0 {
-		return 0
-	}
-	var dot float64
+func dot(left, right []float64) float64 {
+	right = right[:len(left)]
+	var sum float64
 	for n := range left {
-		dot += left[n] * right[n]
+		sum += left[n] * right[n]
 	}
-	return dot / (leftNorm * rightNorm)
-}
-
-func normalizeScore(score float64) float64 {
-	if score <= 0 {
-		return 0
-	}
-	return score / (score + 1)
-}
-
-func normalizeVectorScore(score float64) float64 {
-	if score <= -1 {
-		return 0
-	}
-	if score >= 1 {
-		return 1
-	}
-	return (score + 1) / 2
+	return sum
 }

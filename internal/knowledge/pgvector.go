@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/cortexgo/cortexgo/internal/tenant"
 )
 
 type PGVectorHit struct {
@@ -63,7 +65,7 @@ func (s *PGVectorStore) Upsert(ctx context.Context, chunks []Chunk, vectors [][]
 	}
 	previous := s.metadata
 	s.initializeMetadataLocked(dimension)
-	if err := s.client.Upsert(ctx, s.namespace, chunks, vectors); err != nil {
+	if err := s.client.Upsert(ctx, s.namespace, scopeExternalChunks(ctx, chunks), vectors); err != nil {
 		s.metadata = previous
 		return err
 	}
@@ -88,20 +90,15 @@ func (s *PGVectorStore) SearchVectorWithFilter(ctx context.Context, vector []flo
 	if err != nil {
 		return nil, err
 	}
-	results := make([]VectorResult, len(hits))
-	for index, hit := range hits {
-		chunk := Chunk{
-			ID: hit.ID, DocumentID: hit.DocumentID, TenantID: hit.TenantID,
-			Text: hit.Text, Title: hit.Title, Source: hit.Source, Page: hit.Page,
-			Ordinal: hit.Ordinal, Metadata: cloneMetadata(hit.Metadata),
-		}
-		results[index] = VectorResult{Chunk: chunk, Citation: CitationForChunk(chunk), Score: hit.Score}
+	converted := make([]MilvusHit, len(hits))
+	for n, hit := range hits {
+		converted[n] = MilvusHit(hit)
 	}
-	return results, nil
+	return externalHitsToResults(ctx, converted), nil
 }
 
 func (s *PGVectorStore) RemoveDocument(ctx context.Context, documentID string) error {
-	return s.client.Delete(ctx, s.namespace, documentID)
+	return s.client.Delete(ctx, s.namespace, tenant.ScopeID(ctx, documentID))
 }
 
 func (s *PGVectorStore) Count(contexts ...context.Context) int {
@@ -125,29 +122,12 @@ func (s *PGVectorStore) VectorMetadata() VectorIndexMetadata {
 func (s *PGVectorStore) ConfigureEmbeddingModel(model string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := validateEmbeddingModel(s.metadata.EmbeddingModel, model); err != nil {
-		return err
-	}
-	if model != "" && s.metadata.EmbeddingModel == "" {
-		s.metadata.EmbeddingModel = model
-		s.initializeMetadataLocked(s.metadata.Dimension)
-	}
-	return nil
+	_, err := configureEmbeddingModel(&s.metadata, s.now, model)
+	return err
 }
 
 func (s *PGVectorStore) initializeMetadataLocked(dimension int) {
-	now := time.Now().UTC()
-	if s.now != nil {
-		now = s.now().UTC()
-	}
-	if s.metadata.FormatVersion == 0 {
-		s.metadata.FormatVersion = 1
-		s.metadata.CreatedAt = now
-	}
-	if dimension > 0 {
-		s.metadata.Dimension = dimension
-	}
-	s.metadata.UpdatedAt = now
+	touchVectorMetadata(&s.metadata, s.now, dimension)
 }
 
 var _ VectorDatabase = (*PGVectorStore)(nil)

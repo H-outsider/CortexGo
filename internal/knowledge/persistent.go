@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 	"time"
 
@@ -88,7 +87,7 @@ func (i *FileVectorIndex) loadEntries(stored map[string]persistedVectorEntry) er
 	}
 	i.metadata.Dimension = dimension
 	for id, entry := range stored {
-		i.entries[id] = vectorEntry{chunk: cloneChunk(entry.Chunk), vector: append([]float64(nil), entry.Vector...)}
+		i.entries[id] = newVectorEntry(entry.Chunk, entry.Vector)
 	}
 	return nil
 }
@@ -120,7 +119,7 @@ func (i *FileVectorIndex) Upsert(ctx context.Context, chunks []Chunk, vectors []
 				}
 			}
 		}
-		i.entries[chunk.ID] = vectorEntry{chunk: cloneChunk(chunk), vector: append([]float64(nil), vectors[n]...)}
+		i.entries[chunk.ID] = newVectorEntry(chunk, vectors[n])
 	}
 	i.initializeMetadataLocked(dimension)
 	if err := i.persistLocked(); err != nil {
@@ -156,22 +155,8 @@ func (i *FileVectorIndex) SearchVectorWithFilter(ctx context.Context, vector []f
 		i.mu.RUnlock()
 		return nil, &VectorDimensionError{Expected: expected, Actual: len(vector), Index: -1}
 	}
-	results := make([]VectorResult, 0, len(i.entries))
-	for _, entry := range i.entries {
-		if entry.chunk.TenantID != tenant.ID(ctx) {
-			continue
-		}
-		if !matchesMetadata(entry.chunk.Metadata, filter) {
-			continue
-		}
-		chunk := cloneChunk(entry.chunk)
-		results = append(results, VectorResult{Chunk: chunk, Citation: CitationForChunk(chunk), Score: cosine(vector, entry.vector)})
-	}
+	results := searchVectorEntries(ctx, i.entries, vector, limit, filter)
 	i.mu.RUnlock()
-	sort.Slice(results, func(a, b int) bool { return results[a].Score > results[b].Score })
-	if len(results) > limit {
-		results = results[:limit]
-	}
 	return results, nil
 }
 
@@ -184,15 +169,11 @@ func (i *FileVectorIndex) VectorMetadata() VectorIndexMetadata {
 func (i *FileVectorIndex) ConfigureEmbeddingModel(model string) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if err := validateEmbeddingModel(i.metadata.EmbeddingModel, model); err != nil {
+	previous := i.metadata
+	changed, err := configureEmbeddingModel(&i.metadata, i.now, model)
+	if err != nil || !changed {
 		return err
 	}
-	if model == "" || i.metadata.EmbeddingModel == model {
-		return nil
-	}
-	previous := i.metadata
-	i.metadata.EmbeddingModel = model
-	i.initializeMetadataLocked(i.metadata.Dimension)
 	if err := i.persistLocked(); err != nil {
 		i.metadata = previous
 		return err
@@ -201,15 +182,7 @@ func (i *FileVectorIndex) ConfigureEmbeddingModel(model string) error {
 }
 
 func (i *FileVectorIndex) initializeMetadataLocked(dimension int) {
-	now := i.currentTime()
-	if i.metadata.FormatVersion == 0 {
-		i.metadata.FormatVersion = 1
-		i.metadata.CreatedAt = now
-	}
-	if dimension > 0 {
-		i.metadata.Dimension = dimension
-	}
-	i.metadata.UpdatedAt = now
+	touchVectorMetadata(&i.metadata, i.now, dimension)
 }
 
 func (i *FileVectorIndex) currentTime() time.Time {
@@ -234,12 +207,24 @@ func (i *FileVectorIndex) RemoveDocument(ctx context.Context, documentID string)
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	scopedID := tenant.ScopeID(ctx, documentID)
+	removed := make(map[string]vectorEntry)
 	for id, entry := range i.entries {
-		if entry.chunk.DocumentID == tenant.ScopeID(ctx, documentID) {
+		if entry.chunk.DocumentID == scopedID {
+			removed[id] = entry
 			delete(i.entries, id)
 		}
 	}
-	return i.persistLocked()
+	if len(removed) == 0 {
+		return nil
+	}
+	if err := i.persistLocked(); err != nil {
+		for id, entry := range removed {
+			i.entries[id] = entry
+		}
+		return err
+	}
+	return nil
 }
 
 func (i *FileVectorIndex) Chunks() []Chunk {
@@ -261,12 +246,20 @@ func (i *FileVectorIndex) persistLocked() error {
 	if err != nil {
 		return fmt.Errorf("knowledge: encode vector index: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(i.path), 0o755); err != nil {
-		return fmt.Errorf("knowledge: create vector index directory: %w", err)
+	return writeFileAtomic(i.path, data, 0o755, ".vector-index-*", "vector index")
+}
+
+// writeFileAtomic replaces path with data via a synced 0600 temp file and a
+// rename, so readers never observe a partially written file. label names the
+// store in error messages.
+func writeFileAtomic(path string, data []byte, dirPerm os.FileMode, tempPattern, label string) error {
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, dirPerm); err != nil {
+		return fmt.Errorf("knowledge: create %s directory: %w", label, err)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(i.path), ".vector-index-*")
+	tmp, err := os.CreateTemp(directory, tempPattern)
 	if err != nil {
-		return fmt.Errorf("knowledge: create vector index temp: %w", err)
+		return fmt.Errorf("knowledge: create %s temp: %w", label, err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
@@ -276,21 +269,21 @@ func (i *FileVectorIndex) persistLocked() error {
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("knowledge: write vector index: %w", err)
+		return fmt.Errorf("knowledge: write %s: %w", label, err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("knowledge: sync vector index: %w", err)
+		return fmt.Errorf("knowledge: sync %s: %w", label, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("knowledge: close vector index: %w", err)
+		return fmt.Errorf("knowledge: close %s: %w", label, err)
 	}
-	if err := os.Rename(tmpName, i.path); err != nil {
-		return fmt.Errorf("knowledge: commit vector index: %w", err)
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("knowledge: commit %s: %w", label, err)
 	}
-	if directory, err := os.Open(filepath.Dir(i.path)); err == nil {
-		_ = directory.Sync()
-		_ = directory.Close()
+	if dir, err := os.Open(directory); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
 	}
 	return nil
 }
