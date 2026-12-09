@@ -68,7 +68,7 @@ func CompactToTokenBudget(ctx context.Context, messages []provider.Message, budg
 		if err != nil {
 			return nil, fmt.Errorf("memory: summarize conversation: %w", err)
 		}
-		result := []provider.Message{{Role: "system", Content: "Conversation summary:\n" + summary}, messages[len(messages)-1]}
+		result := append([]provider.Message{{Role: "system", Content: "Conversation summary:\n" + summary}}, cloneMessages(messages[len(messages)-1:])...)
 		if EstimateTokens(result) <= budget {
 			return result, nil
 		}

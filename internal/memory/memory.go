@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/cortexgo/cortexgo/internal/provider"
-	"github.com/cortexgo/cortexgo/internal/tenant"
 )
 
 // Store 保存和读取会话消息。接口刻意保持简单，便于替换为 PostgreSQL、Redis 或向量记忆。
@@ -58,12 +57,10 @@ type VersionedStore interface {
 }
 
 type InMemory struct {
-	mu       sync.RWMutex
-	sessions map[string][]provider.Message
-	versions map[string]uint64
-	metadata map[string]SessionMetadata
-	policy   LifecyclePolicy
-	now      func() time.Time
+	mu     sync.Mutex
+	table  sessionTable
+	policy LifecyclePolicy
+	now    func() time.Time
 }
 
 func NewInMemory(policies ...LifecyclePolicy) *InMemory {
@@ -71,109 +68,58 @@ func NewInMemory(policies ...LifecyclePolicy) *InMemory {
 	if len(policies) > 0 {
 		policy = normalizePolicy(policies[0])
 	}
-	return &InMemory{
-		sessions: make(map[string][]provider.Message), versions: make(map[string]uint64), metadata: make(map[string]SessionMetadata), policy: policy, now: time.Now,
-	}
+	return &InMemory{table: newSessionTable(), policy: policy, now: time.Now}
 }
 
 func (m *InMemory) Append(ctx context.Context, sessionID string, messages ...provider.Message) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	key := tenant.ScopeID(ctx, sessionID)
-	if metadata := m.metadata[key]; metadata.ArchivedAt != nil {
-		return &SessionArchivedError{SessionID: sessionID}
-	}
-	m.sessions[key] = trimMessages(append(m.sessions[key], cloneMessages(messages)...), m.policy.MaxMessages)
-	m.versions[key]++
-	m.updateMetadata(ctx, key, sessionID, true)
-	return nil
+	_, err := m.write(ctx, sessionID, nil, false, messages)
+	return err
 }
 
 func (m *InMemory) List(ctx context.Context, sessionID string) ([]provider.Message, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	key := tenant.ScopeID(ctx, sessionID)
-	if _, exists := m.metadata[key]; exists {
-		m.updateMetadata(ctx, key, sessionID, false)
-	}
-	result := cloneMessages(m.sessions[key])
-	return result, nil
+	snapshot, err := m.Load(ctx, sessionID)
+	return snapshot.Messages, err
 }
 
 func (m *InMemory) Replace(ctx context.Context, sessionID string, messages ...provider.Message) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	key := tenant.ScopeID(ctx, sessionID)
-	if metadata := m.metadata[key]; metadata.ArchivedAt != nil {
-		return &SessionArchivedError{SessionID: sessionID}
-	}
-	m.sessions[key] = trimMessages(messages, m.policy.MaxMessages)
-	m.versions[key]++
-	m.updateMetadata(ctx, key, sessionID, true)
-	return nil
+	_, err := m.write(ctx, sessionID, nil, true, messages)
+	return err
 }
 
 func (m *InMemory) Load(ctx context.Context, sessionID string) (Snapshot, error) {
+	if err := validateSessionID(sessionID); err != nil {
+		return Snapshot{}, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := tenant.ScopeID(ctx, sessionID)
-	if _, exists := m.metadata[key]; exists {
-		m.updateMetadata(ctx, key, sessionID, false)
-	}
-	return Snapshot{Messages: cloneMessages(m.sessions[key]), Version: m.versions[key], Metadata: m.metadata[key]}, nil
+	snapshot, _ := m.table.load(ctx, sessionID, m.now().UTC())
+	return snapshot, nil
 }
 
 func (m *InMemory) AppendIfVersion(ctx context.Context, sessionID string, expected uint64, messages ...provider.Message) (uint64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	key := tenant.ScopeID(ctx, sessionID)
-	if actual := m.versions[key]; actual != expected {
-		return actual, &VersionConflictError{SessionID: sessionID, Expected: expected, Actual: actual}
-	}
-	if metadata := m.metadata[key]; metadata.ArchivedAt != nil {
-		return m.versions[key], &SessionArchivedError{SessionID: sessionID}
-	}
-	m.sessions[key] = trimMessages(append(m.sessions[key], cloneMessages(messages)...), m.policy.MaxMessages)
-	m.versions[key]++
-	m.updateMetadata(ctx, key, sessionID, true)
-	return m.versions[key], nil
+	return m.write(ctx, sessionID, &expected, false, messages)
 }
 
 func (m *InMemory) ReplaceIfVersion(ctx context.Context, sessionID string, expected uint64, messages ...provider.Message) (uint64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	key := tenant.ScopeID(ctx, sessionID)
-	if actual := m.versions[key]; actual != expected {
-		return actual, &VersionConflictError{SessionID: sessionID, Expected: expected, Actual: actual}
-	}
-	if metadata := m.metadata[key]; metadata.ArchivedAt != nil {
-		return m.versions[key], &SessionArchivedError{SessionID: sessionID}
-	}
-	m.sessions[key] = trimMessages(messages, m.policy.MaxMessages)
-	m.versions[key]++
-	m.updateMetadata(ctx, key, sessionID, true)
-	return m.versions[key], nil
+	return m.write(ctx, sessionID, &expected, true, messages)
 }
 
-func (m *InMemory) updateMetadata(ctx context.Context, key, sessionID string, write bool) {
-	now := m.now().UTC()
-	metadata := m.metadata[key]
-	if metadata.CreatedAt.IsZero() {
-		metadata = SessionMetadata{TenantID: tenant.ID(ctx), SessionID: sessionID, CreatedAt: now}
+func (m *InMemory) write(ctx context.Context, sessionID string, expected *uint64, replace bool, messages []provider.Message) (uint64, error) {
+	if err := validateSessionID(sessionID); err != nil {
+		return 0, err
 	}
-	metadata.LastAccessedAt = now
-	if write {
-		metadata.UpdatedAt = now
-	}
-	metadata.MessageCount = len(m.sessions[key])
-	metadata.Version = m.versions[key]
-	m.metadata[key] = metadata
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.table.write(ctx, sessionID, expected, replace, messages, m.policy.MaxMessages, m.now().UTC())
 }
 
 func (m *InMemory) Metadata(ctx context.Context, sessionID string) (SessionMetadata, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.metadata[tenant.ScopeID(ctx, sessionID)], nil
+	if err := validateSessionID(sessionID); err != nil {
+		return SessionMetadata{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.table.metadataFor(ctx, sessionID), nil
 }
 
 func (m *InMemory) ListPage(ctx context.Context, sessionID string, request PageRequest) (MessagePage, error) {
@@ -185,15 +131,12 @@ func (m *InMemory) ListPage(ctx context.Context, sessionID string, request PageR
 }
 
 func (m *InMemory) Archive(ctx context.Context, sessionID string) error {
+	if err := validateSessionID(sessionID); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := tenant.ScopeID(ctx, sessionID)
-	now := m.now().UTC()
-	m.updateMetadata(ctx, key, sessionID, false)
-	metadata := m.metadata[key]
-	metadata.ArchivedAt = &now
-	metadata.UpdatedAt = now
-	m.metadata[key] = metadata
+	m.table.archive(ctx, sessionID, m.now().UTC())
 	return nil
 }
 
@@ -203,18 +146,10 @@ func (m *InMemory) CleanupExpired(ctx context.Context, before time.Time) (int64,
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var deleted int64
-	for key, metadata := range m.metadata {
-		if !metadata.LastAccessedAt.IsZero() && metadata.LastAccessedAt.Before(before) {
-			delete(m.sessions, key)
-			delete(m.versions, key)
-			delete(m.metadata, key)
-			deleted++
-		}
-	}
-	return deleted, nil
+	return m.table.cleanupExpired(before), nil
 }
 
 func (m *InMemory) LifecyclePolicy() LifecyclePolicy { return m.policy }
 
 var _ LifecycleStore = (*InMemory)(nil)
+var _ VersionedStore = (*InMemory)(nil)

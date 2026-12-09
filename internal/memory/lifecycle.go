@@ -74,7 +74,9 @@ func normalizePolicy(policy LifecyclePolicy) LifecyclePolicy {
 	return policy
 }
 
-func trimMessages(messages []provider.Message, max int) []provider.Message {
+// trimOwned enforces the retention cap by reslicing, without copying. Use it
+// only on slices the caller exclusively owns.
+func trimOwned(messages []provider.Message, max int) []provider.Message {
 	if max > 0 && len(messages) > max {
 		start := len(messages) - max
 		// Do not retain an orphaned tool result without its assistant tool call.
@@ -83,7 +85,7 @@ func trimMessages(messages []provider.Message, max int) []provider.Message {
 		}
 		messages = messages[start:]
 	}
-	return cloneMessages(messages)
+	return messages
 }
 
 func pageMessages(messages []provider.Message, request PageRequest) MessagePage {
