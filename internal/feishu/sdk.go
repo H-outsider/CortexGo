@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -167,7 +168,7 @@ func StartLongConnection(ctx context.Context, appID, appSecret string, chatAgent
 	}
 
 	client := lark.NewClient(appID, appSecret)
-	bot := &Bot{Agent: chatAgent, Sender: SDKSender{Client: client}, History: NewGroupHistory(defaultGroupHistoryLimit), HistorySource: SDKHistorySource{Client: client, Logger: logger}}
+	bot := &Bot{Agent: chatAgent, Sender: SDKSender{Client: client}, History: NewGroupHistory(defaultGroupHistoryLimit), HistorySource: SDKHistorySource{Client: client, Logger: logger}, Logger: logger}
 	eventHandler := dispatcher.NewEventDispatcher("", "").
 		OnP2MessageReceiveV1(func(eventCtx context.Context, event *larkim.P2MessageReceiveV1) error {
 			return bot.handleSDKEvent(eventCtx, event, logger)
@@ -178,8 +179,18 @@ func StartLongConnection(ctx context.Context, appID, appSecret string, chatAgent
 		larkws.WithLogLevel(larkcore.LogLevelInfo),
 	)
 	logger.Printf("Feishu bot long connection starting")
-	return wsClient.Start(ctx)
+	err := wsClient.Start(ctx)
+	drainCtx, cancel := context.WithTimeout(context.Background(), ShutdownGrace)
+	defer cancel()
+	if drainErr := bot.Shutdown(drainCtx); drainErr != nil {
+		logger.Printf("feishu: in-flight messages did not finish within %v; cancelled them", ShutdownGrace)
+	}
+	return err
 }
+
+// ShutdownGrace is how long StartLongConnection waits for messages that are
+// being answered when the connection stops.
+const ShutdownGrace = 30 * time.Second
 
 // handleSDKEvent converts an im.message.receive_v1 event and handles it. Only
 // metadata is logged, never message contents.
@@ -191,6 +202,12 @@ func (b *Bot) handleSDKEvent(ctx context.Context, event *larkim.P2MessageReceive
 	if message.MessageId == nil || message.ChatId == nil || message.ChatType == nil || message.MessageType == nil || message.Content == nil {
 		return fmt.Errorf("feishu: received an incomplete message event")
 	}
+	if err := b.begin(); err != nil {
+		return err
+	}
+	defer b.inflight.Done()
+	ctx, cancel := b.detach(ctx)
+	defer cancel()
 	mentions := sdkMentions(message.Mentions)
 	logger.Printf("Feishu message received: id=%s chat_id=%s chat_type=%s message_type=%s mentions=%d bot_mention=%t", *message.MessageId, *message.ChatId, *message.ChatType, *message.MessageType, len(mentions), botMentionedInContent(*message.Content, mentions, defaultBotName))
 	err := b.Handle(ctx, Message{

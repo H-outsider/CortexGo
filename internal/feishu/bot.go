@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log"
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cortexgo/cortexgo/internal/agent"
 	"github.com/cortexgo/cortexgo/internal/tenant"
@@ -65,6 +67,16 @@ type Bot struct {
 	// HistorySource hydrates History when the bot has just started and has no
 	// in-memory messages for a group yet.
 	HistorySource GroupHistorySource
+	// Logger, if set, records agent failures. Only IDs and the error are
+	// logged, never message text.
+	Logger *log.Logger
+
+	lifecycleOnce sync.Once
+	lifecycleMu   sync.Mutex
+	draining      bool
+	inflight      sync.WaitGroup
+	hardStop      context.Context
+	hardCancel    context.CancelFunc
 
 	seenMu       sync.Mutex
 	seenMessages map[string]struct{}
@@ -159,15 +171,85 @@ func (b *Bot) Handle(ctx context.Context, message Message) error {
 	if text == "" {
 		reply = emptyTextMessage
 	} else if result, chatErr := b.Agent.ChatWithResult(ctx, "feishu:"+message.ChatID, input); chatErr != nil {
+		if b.Logger != nil {
+			b.Logger.Printf("feishu: agent failed for message %s in chat %s: %v", message.ID, message.ChatID, chatErr)
+		}
 		reply = "智能体暂时无法处理这条消息，请稍后再试。"
 	} else {
 		reply = cleanAgentReply(result.Content)
 	}
 
+	// The agent call may have ended because ctx was cancelled (for example at
+	// shutdown). Send the reply on its own bounded context so the user still
+	// gets an answer, or at least the fallback message.
+	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), replySendTimeout)
+	defer cancel()
 	if private {
-		return b.Sender.SendText(ctx, message.ChatID, reply)
+		return b.Sender.SendText(sendCtx, message.ChatID, reply)
 	}
-	return b.Sender.ReplyText(ctx, message.ID, reply)
+	return b.Sender.ReplyText(sendCtx, message.ID, reply)
+}
+
+// replySendTimeout bounds the final reply, which is sent even when the
+// handling context has already been cancelled.
+const replySendTimeout = 10 * time.Second
+
+// ErrShuttingDown is returned for events that arrive after Shutdown began.
+// Feishu redelivers unacknowledged events, so another instance can take them.
+var ErrShuttingDown = errors.New("feishu: bot is shutting down")
+
+func (b *Bot) initLifecycle() {
+	b.lifecycleOnce.Do(func() {
+		b.hardStop, b.hardCancel = context.WithCancel(context.Background())
+	})
+}
+
+// begin registers one in-flight event. It fails once Shutdown has started.
+func (b *Bot) begin() error {
+	b.initLifecycle()
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	if b.draining {
+		return ErrShuttingDown
+	}
+	b.inflight.Add(1)
+	return nil
+}
+
+// detach returns a context that keeps eventCtx's values but outlives its
+// cancellation, ending only when Shutdown's grace period runs out. The SDK
+// cancels eventCtx as soon as the connection stops, which would otherwise
+// abort every message being answered at that moment.
+func (b *Bot) detach(eventCtx context.Context) (context.Context, context.CancelFunc) {
+	b.initLifecycle()
+	ctx, cancel := context.WithCancel(context.WithoutCancel(eventCtx))
+	stop := context.AfterFunc(b.hardStop, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
+// Shutdown stops accepting events and waits for in-flight ones to finish. If
+// ctx ends first, in-flight agent calls are cancelled; their fallback replies
+// are still sent, bounded by replySendTimeout. It returns ctx.Err() when the
+// grace period was exceeded.
+func (b *Bot) Shutdown(ctx context.Context) error {
+	b.initLifecycle()
+	b.lifecycleMu.Lock()
+	b.draining = true
+	b.lifecycleMu.Unlock()
+
+	done := make(chan struct{})
+	go func() { b.inflight.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		b.hardCancel()
+		select {
+		case <-done:
+		case <-time.After(replySendTimeout + time.Second):
+		}
+		return ctx.Err()
+	}
 }
 
 func (b *Bot) TenantIDOrDefault() string {
