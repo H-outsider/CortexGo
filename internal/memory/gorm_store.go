@@ -94,8 +94,12 @@ func (s *GORMStore) Load(ctx context.Context, sessionID string) (Snapshot, error
 		return Snapshot{}, err
 	}
 	now := s.currentTime()
+	// The touch runs outside the write transaction, so guard it with the
+	// version that was read: a writer that committed in between has already
+	// refreshed last_accessed_at and must not get its message_count replaced
+	// with this stale value.
 	if err := s.DB.WithContext(ctx).Model(&MemorySession{}).
-		Where("tenant_id = ? AND session_id = ?", tenant.ID(ctx), sessionID).
+		Where("tenant_id = ? AND session_id = ? AND version = ?", tenant.ID(ctx), sessionID, row.Version).
 		UpdateColumns(map[string]any{"last_accessed_at": now, "message_count": len(messages)}).Error; err != nil {
 		return Snapshot{}, fmt.Errorf("memory: touch session: %w", err)
 	}
@@ -161,9 +165,9 @@ func (s *GORMStore) mutate(ctx context.Context, sessionID string, expected *uint
 		if replace {
 			next = cloneMessages(messages)
 		} else {
-			next = append(current, cloneMessages(messages)...)
+			next = append(current, messages...)
 		}
-		next = trimMessages(next, s.policy.MaxMessages)
+		next = trimOwned(next, s.policy.MaxMessages)
 		encoded, err := json.Marshal(next)
 		if err != nil {
 			return fmt.Errorf("memory: encode session: %w", err)
