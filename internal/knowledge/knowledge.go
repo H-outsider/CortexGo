@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -202,12 +201,41 @@ type DocumentRemover interface {
 
 type InMemoryIndex struct {
 	mu      sync.RWMutex
-	chunks  map[string]Chunk
+	chunks  map[string]*lexicalEntry
 	options BM25Options
 }
 
+// lexicalEntry is an immutable indexed chunk with its BM25F term statistics
+// precomputed at insert time, so queries never re-tokenize stored text.
+// Entries are replaced, never mutated, which lets searches keep pointers to
+// them after releasing the read lock.
+type lexicalEntry struct {
+	chunk Chunk
+	// terms maps each token to its frequency in the content, title and
+	// metadata fields respectively.
+	terms   map[string][bm25Fields]int
+	lengths [bm25Fields]int
+}
+
+const bm25Fields = 3
+
+func newLexicalEntry(chunk Chunk) *lexicalEntry {
+	entry := &lexicalEntry{chunk: cloneChunk(chunk)}
+	fields := [bm25Fields][]string{tokenize(chunk.Text), tokenize(chunk.Title), metadataTokens(chunk.Metadata)}
+	entry.terms = make(map[string][bm25Fields]int, len(fields[0]))
+	for field, tokens := range fields {
+		entry.lengths[field] = len(tokens)
+		for _, token := range tokens {
+			counts := entry.terms[token]
+			counts[field]++
+			entry.terms[token] = counts
+		}
+	}
+	return entry
+}
+
 func NewInMemoryIndex() *InMemoryIndex {
-	return &InMemoryIndex{chunks: make(map[string]Chunk), options: DefaultBM25Options()}
+	return &InMemoryIndex{chunks: make(map[string]*lexicalEntry), options: DefaultBM25Options()}
 }
 
 // BM25Options controls BM25F scoring across content, title, and metadata.
@@ -227,7 +255,7 @@ func NewInMemoryIndexWithOptions(options BM25Options) (*InMemoryIndex, error) {
 	if err := validateBM25Options(options); err != nil {
 		return nil, err
 	}
-	return &InMemoryIndex{chunks: make(map[string]Chunk), options: options}, nil
+	return &InMemoryIndex{chunks: make(map[string]*lexicalEntry), options: options}, nil
 }
 
 func (i *InMemoryIndex) Add(ctx context.Context, document Document) error {
@@ -245,28 +273,40 @@ func (i *InMemoryIndex) UpsertChunks(ctx context.Context, chunks []Chunk) error 
 	if err := contextError(ctx); err != nil {
 		return err
 	}
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	for _, chunk := range chunks {
+	// Tokenize outside the write lock so searches are not blocked by it.
+	entries := make([]*lexicalEntry, len(chunks))
+	for n, chunk := range chunks {
 		chunk = scopeChunk(ctx, chunk)
-		if err := i.addChunkLocked(chunk); err != nil {
+		if err := validateLexicalChunk(chunk); err != nil {
 			return err
 		}
+		entries[n] = newLexicalEntry(chunk)
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for _, entry := range entries {
+		i.chunks[entry.chunk.ID] = entry
 	}
 	return nil
 }
 
+// addChunk inserts an already tenant-scoped chunk, e.g. one reloaded from a
+// persistent vector index.
 func (i *InMemoryIndex) addChunk(chunk Chunk) error {
+	if err := validateLexicalChunk(chunk); err != nil {
+		return err
+	}
+	entry := newLexicalEntry(chunk)
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return i.addChunkLocked(chunk)
+	i.chunks[chunk.ID] = entry
+	return nil
 }
 
-func (i *InMemoryIndex) addChunkLocked(chunk Chunk) error {
+func validateLexicalChunk(chunk Chunk) error {
 	if chunk.ID == "" || strings.TrimSpace(chunk.Text) == "" {
 		return fmt.Errorf("knowledge: chunk ID and text are required")
 	}
-	i.chunks[chunk.ID] = cloneChunk(chunk)
 	return nil
 }
 
@@ -278,42 +318,39 @@ func (i *InMemoryIndex) SearchWithFilter(ctx context.Context, query string, limi
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
-	terms := tokenize(query)
+	terms := uniqueTerms(tokenize(query))
 	if len(terms) == 0 {
 		return nil, fmt.Errorf("knowledge: query is empty")
 	}
 	if limit <= 0 {
 		limit = 10
 	}
+	tenantID := tenant.ID(ctx)
 	i.mu.RLock()
-	candidates := make([]Chunk, 0, len(i.chunks))
-	for _, chunk := range i.chunks {
-		if tenantID := tenant.ID(ctx); chunk.TenantID != tenantID {
+	candidates := make([]*lexicalEntry, 0, len(i.chunks))
+	for _, entry := range i.chunks {
+		if entry.chunk.TenantID != tenantID || !matchesMetadata(entry.chunk.Metadata, filter) {
 			continue
 		}
-		if !matchesMetadata(chunk.Metadata, filter) {
-			continue
-		}
-		candidates = append(candidates, cloneChunk(chunk))
+		candidates = append(candidates, entry)
 	}
 	options := i.options
 	i.mu.RUnlock()
-	corpus := newBM25Corpus(candidates)
-	results := make([]Result, 0, len(candidates))
-	for _, chunk := range candidates {
-		score := corpus.score(uniqueTerms(terms), chunk, options)
-		if score > 0 {
-			results = append(results, Result{Chunk: chunk, Citation: CitationForChunk(chunk), Score: score, LexicalScore: score})
+
+	// Corpus statistics are relative to the visible candidate set (tenant and
+	// metadata filter), and only the query terms' document frequencies matter.
+	stats := newBM25Stats(candidates, terms)
+	scored := make([]scoredItem[*lexicalEntry], 0, len(candidates))
+	for _, entry := range candidates {
+		if score := stats.score(terms, entry, options); score > 0 {
+			scored = append(scored, scoredItem[*lexicalEntry]{score: score, id: entry.chunk.ID, item: entry})
 		}
 	}
-	sort.Slice(results, func(a, b int) bool {
-		if results[a].Score == results[b].Score {
-			return results[a].Chunk.ID < results[b].Chunk.ID
-		}
-		return results[a].Score > results[b].Score
-	})
-	if len(results) > limit {
-		results = results[:limit]
+	scored = topScored(scored, limit)
+	results := make([]Result, len(scored))
+	for n, item := range scored {
+		chunk := cloneChunk(item.item.chunk)
+		results[n] = Result{Chunk: chunk, Citation: CitationForChunk(chunk), Score: item.score, LexicalScore: item.score}
 	}
 	return results, nil
 }
@@ -322,10 +359,11 @@ func (i *InMemoryIndex) RemoveDocument(ctx context.Context, documentID string) e
 	if err := contextError(ctx); err != nil {
 		return err
 	}
+	scopedID := tenant.ScopeID(ctx, documentID)
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	for id, chunk := range i.chunks {
-		if chunk.DocumentID == tenant.ScopeID(ctx, documentID) {
+	for id, entry := range i.chunks {
+		if entry.chunk.DocumentID == scopedID {
 			delete(i.chunks, id)
 		}
 	}
@@ -349,120 +387,118 @@ func matchesMetadata(metadata map[string]string, filter MetadataFilter) bool {
 	return true
 }
 
+// tokenize lowercases text and splits it into letter/digit words. Runs of Han
+// characters additionally emit every single character and every bigram so
+// Chinese text matches without a dictionary. Tokens are substrings of one
+// lowered copy, so tokenizing allocates little beyond the result slice.
 func tokenize(text string) []string {
-	var tokens []string
-	var word []rune
-	var han []rune
-	flush := func() {
-		if len(word) > 0 {
-			tokens = append(tokens, string(word))
-			word = word[:0]
+	lowered := strings.ToLower(text)
+	tokens := make([]string, 0, len(lowered)/6+1)
+	wordStart, hanStart := -1, -1
+	var hanOffsets []int
+	flushWord := func(end int) {
+		if wordStart >= 0 {
+			tokens = append(tokens, lowered[wordStart:end])
+			wordStart = -1
 		}
 	}
-	flushHan := func() {
-		if len(han) == 0 {
+	flushHan := func(end int) {
+		if hanStart < 0 {
 			return
 		}
-		tokens = append(tokens, string(han))
-		for _, r := range han {
-			tokens = append(tokens, string(r))
+		tokens = append(tokens, lowered[hanStart:end])
+		hanOffsets = append(hanOffsets, end)
+		for n := 0; n+1 < len(hanOffsets); n++ {
+			tokens = append(tokens, lowered[hanOffsets[n]:hanOffsets[n+1]])
 		}
-		for i := 0; i+1 < len(han); i++ {
-			tokens = append(tokens, string(han[i:i+2]))
+		for n := 0; n+2 < len(hanOffsets); n++ {
+			tokens = append(tokens, lowered[hanOffsets[n]:hanOffsets[n+2]])
 		}
-		han = han[:0]
+		hanStart = -1
+		hanOffsets = hanOffsets[:0]
 	}
-	for _, r := range strings.ToLower(text) {
+	for offset, r := range lowered {
 		switch {
 		case unicode.Is(unicode.Han, r):
-			flush()
-			han = append(han, r)
+			flushWord(offset)
+			if hanStart < 0 {
+				hanStart = offset
+			}
+			hanOffsets = append(hanOffsets, offset)
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			flushHan()
-			word = append(word, r)
+			flushHan(offset)
+			if wordStart < 0 {
+				wordStart = offset
+			}
 		default:
-			flushHan()
-			flush()
+			flushHan(offset)
+			flushWord(offset)
 		}
 	}
-	flushHan()
-	flush()
+	flushHan(len(lowered))
+	flushWord(len(lowered))
 	return tokens
 }
 
-type bm25Document struct {
-	content  map[string]int
-	title    map[string]int
-	metadata map[string]int
-	lengths  [3]int
+// bm25Stats holds corpus statistics for one query over one candidate set.
+type bm25Stats struct {
+	df      []int // document frequency per query term, aligned with terms
+	average [bm25Fields]float64
+	size    int
 }
 
-type bm25Corpus struct {
-	documents map[string]bm25Document
-	df        map[string]int
-	average   [3]float64
-	size      int
-}
-
-func newBM25Corpus(chunks []Chunk) bm25Corpus {
-	corpus := bm25Corpus{documents: make(map[string]bm25Document, len(chunks)), df: make(map[string]int), size: len(chunks)}
-	for _, chunk := range chunks {
-		fields := [][]string{tokenize(chunk.Text), tokenize(chunk.Title), metadataTokens(chunk.Metadata)}
-		document := bm25Document{}
-		document.content = tokenCounts(fields[0])
-		document.title = tokenCounts(fields[1])
-		document.metadata = tokenCounts(fields[2])
-		seen := make(map[string]struct{})
-		for field, tokens := range fields {
-			document.lengths[field] = len(tokens)
-			corpus.average[field] += float64(len(tokens))
-			for _, token := range tokens {
-				seen[token] = struct{}{}
+func newBM25Stats(candidates []*lexicalEntry, terms []string) bm25Stats {
+	stats := bm25Stats{df: make([]int, len(terms)), size: len(candidates)}
+	for _, entry := range candidates {
+		for field, length := range entry.lengths {
+			stats.average[field] += float64(length)
+		}
+		for n, term := range terms {
+			if _, ok := entry.terms[term]; ok {
+				stats.df[n]++
 			}
 		}
-		for token := range seen {
-			corpus.df[token]++
-		}
-		corpus.documents[chunk.ID] = document
 	}
-	if corpus.size > 0 {
-		for field := range corpus.average {
-			corpus.average[field] /= float64(corpus.size)
+	if stats.size > 0 {
+		for field := range stats.average {
+			stats.average[field] /= float64(stats.size)
 		}
 	}
-	return corpus
+	return stats
 }
 
-func (c bm25Corpus) score(terms []string, chunk Chunk, options BM25Options) float64 {
-	document, ok := c.documents[chunk.ID]
-	if !ok || c.size == 0 {
+func (s bm25Stats) score(terms []string, entry *lexicalEntry, options BM25Options) float64 {
+	if s.size == 0 {
 		return 0
 	}
-	fields := []map[string]int{document.content, document.title, document.metadata}
-	weights := []float64{options.ContentWeight, options.TitleWeight, options.MetadataWeight}
+	weights := [bm25Fields]float64{options.ContentWeight, options.TitleWeight, options.MetadataWeight}
 	var score float64
-	for _, term := range terms {
-		df := c.df[term]
+	for n, term := range terms {
+		df := s.df[n]
 		if df == 0 {
 			continue
 		}
+		counts, ok := entry.terms[term]
+		if !ok {
+			continue
+		}
 		var weightedTF float64
-		for field, counts := range fields {
-			frequency := float64(counts[term])
+		for field, count := range counts {
+			frequency := float64(count)
 			if frequency == 0 || weights[field] == 0 {
 				continue
 			}
-			averageLength := c.average[field]
+			averageLength := s.average[field]
 			lengthRatio := 1.0
 			if averageLength > 0 {
-				lengthRatio = float64(document.lengths[field]) / averageLength
+				lengthRatio = float64(entry.lengths[field]) / averageLength
 			}
 			weightedTF += weights[field] * frequency / (1 - options.B + options.B*lengthRatio)
 		}
 		if weightedTF == 0 {
 			continue
 		}
-		idf := math.Log(1 + (float64(c.size-df)+0.5)/(float64(df)+0.5))
+		idf := math.Log(1 + (float64(s.size-df)+0.5)/(float64(df)+0.5))
 		score += idf * ((options.K1 + 1) * weightedTF) / (options.K1 + weightedTF)
 	}
 	return score
@@ -482,14 +518,6 @@ func validateBM25Options(options BM25Options) error {
 		return fmt.Errorf("knowledge: at least one BM25 field weight must be positive")
 	}
 	return nil
-}
-
-func tokenCounts(tokens []string) map[string]int {
-	counts := make(map[string]int, len(tokens))
-	for _, token := range tokens {
-		counts[token]++
-	}
-	return counts
 }
 
 func uniqueTerms(terms []string) []string {

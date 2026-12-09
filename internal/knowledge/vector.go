@@ -94,6 +94,40 @@ type InMemoryVectorIndex struct {
 type vectorEntry struct {
 	chunk  Chunk
 	vector []float64
+	norm   float64
+}
+
+// newVectorEntry copies chunk and vector and caches the vector norm so
+// searches compute only one dot product per entry.
+func newVectorEntry(chunk Chunk, vector []float64) vectorEntry {
+	vector = append([]float64(nil), vector...)
+	return vectorEntry{chunk: cloneChunk(chunk), vector: vector, norm: norm(vector)}
+}
+
+// searchVectorEntries ranks the entries visible to the tenant in ctx by
+// cosine similarity. Callers must hold the lock protecting entries and must
+// have validated the query dimension.
+func searchVectorEntries(ctx context.Context, entries map[string]vectorEntry, query []float64, limit int, filter MetadataFilter) []VectorResult {
+	tenantID := tenant.ID(ctx)
+	queryNorm := norm(query)
+	scored := make([]scoredItem[struct{}], 0, len(entries))
+	for _, entry := range entries {
+		if entry.chunk.TenantID != tenantID || !matchesMetadata(entry.chunk.Metadata, filter) {
+			continue
+		}
+		var score float64
+		if queryNorm != 0 && entry.norm != 0 {
+			score = dot(query, entry.vector) / (queryNorm * entry.norm)
+		}
+		scored = append(scored, scoredItem[struct{}]{score: score, id: entry.chunk.ID})
+	}
+	scored = topScored(scored, limit)
+	results := make([]VectorResult, len(scored))
+	for n, item := range scored {
+		chunk := cloneChunk(entries[item.id].chunk)
+		results[n] = VectorResult{Chunk: chunk, Citation: CitationForChunk(chunk), Score: item.score}
+	}
+	return results
 }
 
 func NewInMemoryVectorIndex() *InMemoryVectorIndex {
@@ -116,7 +150,7 @@ func (i *InMemoryVectorIndex) Upsert(ctx context.Context, chunks []Chunk, vector
 	i.initializeMetadataLocked(dimension)
 	for n, chunk := range chunks {
 		chunk = scopeChunk(ctx, chunk)
-		i.entries[chunk.ID] = vectorEntry{chunk: cloneChunk(chunk), vector: append([]float64(nil), vectors[n]...)}
+		i.entries[chunk.ID] = newVectorEntry(chunk, vectors[n])
 	}
 	return nil
 }
@@ -141,27 +175,8 @@ func (i *InMemoryVectorIndex) SearchVectorWithFilter(ctx context.Context, vector
 		i.mu.RUnlock()
 		return nil, &VectorDimensionError{Expected: expected, Actual: len(vector), Index: -1}
 	}
-	results := make([]VectorResult, 0, len(i.entries))
-	for _, entry := range i.entries {
-		if entry.chunk.TenantID != tenant.ID(ctx) {
-			continue
-		}
-		if !matchesMetadata(entry.chunk.Metadata, filter) {
-			continue
-		}
-		chunk := cloneChunk(entry.chunk)
-		results = append(results, VectorResult{Chunk: chunk, Citation: CitationForChunk(chunk), Score: cosine(vector, entry.vector)})
-	}
+	results := searchVectorEntries(ctx, i.entries, vector, limit, filter)
 	i.mu.RUnlock()
-	sort.Slice(results, func(a, b int) bool {
-		if results[a].Score == results[b].Score {
-			return results[a].Chunk.ID < results[b].Chunk.ID
-		}
-		return results[a].Score > results[b].Score
-	})
-	if len(results) > limit {
-		results = results[:limit]
-	}
 	return results, nil
 }
 
@@ -518,16 +533,21 @@ func norm(vector []float64) float64 {
 	return math.Sqrt(sum)
 }
 
+func dot(left, right []float64) float64 {
+	right = right[:len(left)]
+	var sum float64
+	for n := range left {
+		sum += left[n] * right[n]
+	}
+	return sum
+}
+
 func cosine(left, right []float64) float64 {
 	leftNorm, rightNorm := norm(left), norm(right)
 	if leftNorm == 0 || rightNorm == 0 {
 		return 0
 	}
-	var dot float64
-	for n := range left {
-		dot += left[n] * right[n]
-	}
-	return dot / (leftNorm * rightNorm)
+	return dot(left, right) / (leftNorm * rightNorm)
 }
 
 func normalizeScore(score float64) float64 {

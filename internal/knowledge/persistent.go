@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 	"time"
 
@@ -88,7 +87,7 @@ func (i *FileVectorIndex) loadEntries(stored map[string]persistedVectorEntry) er
 	}
 	i.metadata.Dimension = dimension
 	for id, entry := range stored {
-		i.entries[id] = vectorEntry{chunk: cloneChunk(entry.Chunk), vector: append([]float64(nil), entry.Vector...)}
+		i.entries[id] = newVectorEntry(entry.Chunk, entry.Vector)
 	}
 	return nil
 }
@@ -120,7 +119,7 @@ func (i *FileVectorIndex) Upsert(ctx context.Context, chunks []Chunk, vectors []
 				}
 			}
 		}
-		i.entries[chunk.ID] = vectorEntry{chunk: cloneChunk(chunk), vector: append([]float64(nil), vectors[n]...)}
+		i.entries[chunk.ID] = newVectorEntry(chunk, vectors[n])
 	}
 	i.initializeMetadataLocked(dimension)
 	if err := i.persistLocked(); err != nil {
@@ -156,22 +155,8 @@ func (i *FileVectorIndex) SearchVectorWithFilter(ctx context.Context, vector []f
 		i.mu.RUnlock()
 		return nil, &VectorDimensionError{Expected: expected, Actual: len(vector), Index: -1}
 	}
-	results := make([]VectorResult, 0, len(i.entries))
-	for _, entry := range i.entries {
-		if entry.chunk.TenantID != tenant.ID(ctx) {
-			continue
-		}
-		if !matchesMetadata(entry.chunk.Metadata, filter) {
-			continue
-		}
-		chunk := cloneChunk(entry.chunk)
-		results = append(results, VectorResult{Chunk: chunk, Citation: CitationForChunk(chunk), Score: cosine(vector, entry.vector)})
-	}
+	results := searchVectorEntries(ctx, i.entries, vector, limit, filter)
 	i.mu.RUnlock()
-	sort.Slice(results, func(a, b int) bool { return results[a].Score > results[b].Score })
-	if len(results) > limit {
-		results = results[:limit]
-	}
 	return results, nil
 }
 
