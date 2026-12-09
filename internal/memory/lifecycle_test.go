@@ -12,6 +12,7 @@ import (
 	"github.com/cortexgo/cortexgo/internal/tenant"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func lifecycleMessages(count int) []provider.Message {
@@ -121,7 +122,7 @@ func TestFileStoreSessionLifecyclePersistsMetadata(t *testing.T) {
 }
 
 func TestGORMStoreSessionLifecycle(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:lifecycle?mode=memory&cache=shared"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open("file:"+filepath.Join(t.TempDir(), "lifecycle.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		t.Fatal(err)
 	}
