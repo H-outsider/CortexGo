@@ -19,3 +19,12 @@ func TestCostRates(t *testing.T) {
 		t.Fatalf("cost=%v", r.event.CostUSD)
 	}
 }
+
+func TestCostMonitorKeepsCostForUnknownModelAndToleratesNilRecorder(t *testing.T) {
+	r := &recorder{}
+	CostMonitor{Recorder: r}.Record(context.Background(), ModelEvent{Model: "unknown", CostUSD: 0.5})
+	if r.event.CostUSD != 0.5 {
+		t.Fatalf("cost=%v, want caller-provided cost", r.event.CostUSD)
+	}
+	CostMonitor{}.Record(context.Background(), ModelEvent{Model: "m"})
+}
