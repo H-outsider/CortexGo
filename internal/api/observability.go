@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strings"
@@ -19,7 +20,7 @@ func RequestID(ctx context.Context) string { v, _ := ctx.Value(requestIDKey).(st
 func newID() string {
 	b := make([]byte, 16)
 	if _, e := rand.Read(b); e == nil {
-		return fmt.Sprintf("%x", b)
+		return hex.EncodeToString(b)
 	}
 	return fmt.Sprintf("%d", time.Now().UnixNano())
 }
@@ -91,12 +92,12 @@ func (m *Metrics) middleware(next http.Handler) http.Handler {
 }
 func requestMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := r.Header.Get("X-Request-ID")
+		id := r.Header.Get(headerRequestID)
 		if id == "" || len(id) > 128 || strings.ContainsAny(id, "\r\n \t") {
 			id = newID()
 		}
-		w.Header().Set("X-Request-ID", id)
-		w.Header().Set("X-Trace-ID", id)
+		w.Header().Set(headerRequestID, id)
+		w.Header().Set(headerTraceID, id)
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey, id)))
 	})
 }
