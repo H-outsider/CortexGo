@@ -40,6 +40,9 @@ func (m MultiSink) RecordModel(ctx context.Context, e telemetry.ModelEvent) {
 	}
 }
 
+// Langfuse sends each event synchronously over HTTP. Wrap it in NewAsyncSink
+// before putting it on a request path so a slow or down Langfuse cannot add
+// latency to requests.
 type Langfuse struct {
 	BaseURL, PublicKey, SecretKey string
 	HTTPClient                    *http.Client
