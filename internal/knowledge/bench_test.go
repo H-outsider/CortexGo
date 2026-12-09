@@ -111,14 +111,16 @@ func BenchmarkInMemoryVectorIndexSearch(b *testing.B) {
 	}
 }
 
-func BenchmarkCosine(b *testing.B) {
+// BenchmarkVectorDot measures the per-entry cost of vector search; entry
+// norms are cached, so scoring one entry is a single dot product.
+func BenchmarkVectorDot(b *testing.B) {
 	r := rand.New(rand.NewSource(3))
 	vectors := benchVectors(r, 2, 768)
 	b.ReportAllocs()
 	b.ResetTimer()
 	var sink float64
 	for n := 0; n < b.N; n++ {
-		sink += cosine(vectors[0], vectors[1])
+		sink += dot(vectors[0], vectors[1])
 	}
 	_ = sink
 }

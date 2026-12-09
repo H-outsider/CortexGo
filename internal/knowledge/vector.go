@@ -288,11 +288,3 @@ func dot(left, right []float64) float64 {
 	}
 	return sum
 }
-
-func cosine(left, right []float64) float64 {
-	leftNorm, rightNorm := norm(left), norm(right)
-	if leftNorm == 0 || rightNorm == 0 {
-		return 0
-	}
-	return dot(left, right) / (leftNorm * rightNorm)
-}
