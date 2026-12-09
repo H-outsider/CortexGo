@@ -165,6 +165,7 @@ func (s *Server) logInternalError(r *http.Request, err error, status int) {
 }
 
 // Serve starts the server and returns when ctx is cancelled or the server fails.
+// Zero-valued read and idle timeouts are replaced with safe defaults.
 func Serve(ctx context.Context, srv *http.Server) error {
 	return serveUntilDone(ctx, srv, srv.ListenAndServe)
 }
@@ -174,7 +175,30 @@ func ServeTLS(ctx context.Context, srv *http.Server, certFile, keyFile string) e
 	return serveUntilDone(ctx, srv, func() error { return srv.ListenAndServeTLS(certFile, keyFile) })
 }
 
+// Defaults applied by Serve and ServeTLS to timeouts left at zero. They stop
+// slow-header (Slowloris) and slow-body clients from holding connections
+// forever. No write timeout is set because SSE responses stream for as long
+// as the model runs. Set a field to a negative value to disable it.
+const (
+	DefaultReadHeaderTimeout = 10 * time.Second
+	DefaultReadTimeout       = 60 * time.Second
+	DefaultIdleTimeout       = 120 * time.Second
+)
+
+func applyServerTimeouts(srv *http.Server) {
+	if srv.ReadHeaderTimeout == 0 {
+		srv.ReadHeaderTimeout = DefaultReadHeaderTimeout
+	}
+	if srv.ReadTimeout == 0 {
+		srv.ReadTimeout = DefaultReadTimeout
+	}
+	if srv.IdleTimeout == 0 {
+		srv.IdleTimeout = DefaultIdleTimeout
+	}
+}
+
 func serveUntilDone(ctx context.Context, srv *http.Server, listen func() error) error {
+	applyServerTimeouts(srv)
 	errc := make(chan error, 1)
 	go func() { errc <- listen() }()
 	select {
