@@ -3,6 +3,7 @@ package knowledge
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +46,27 @@ func WithImportChunkOptions(options ChunkOptions) AsyncImporterOption {
 	return func(importer *AsyncImporter) { importer.chunkOptions = options }
 }
 
+// Defaults for how long finished import jobs stay queryable via Progress.
+const (
+	DefaultImportJobRetention    = time.Hour
+	DefaultMaxFinishedImportJobs = 1000
+)
+
+// WithImportJobRetention bounds the memory used by finished (completed or
+// failed) jobs: they are forgotten after ttl, and only the newest maxFinished
+// are kept. Queued and running jobs are never evicted. Non-positive values
+// keep the corresponding default.
+func WithImportJobRetention(ttl time.Duration, maxFinished int) AsyncImporterOption {
+	return func(importer *AsyncImporter) {
+		if ttl > 0 {
+			importer.jobRetention = ttl
+		}
+		if maxFinished > 0 {
+			importer.maxFinishedJobs = maxFinished
+		}
+	}
+}
+
 func WithEmbeddingBatchSize(size int) AsyncImporterOption {
 	return func(importer *AsyncImporter) {
 		if size > 0 {
@@ -65,6 +87,8 @@ type AsyncImporter struct {
 	jobSequence        atomic.Uint64
 	mu                 sync.RWMutex
 	jobs               map[string]ImportProgress
+	jobRetention       time.Duration
+	maxFinishedJobs    int
 }
 
 func NewAsyncImporter(loader Loader, index Index, versions *VersionStore, options ...AsyncImporterOption) *AsyncImporter {
@@ -78,6 +102,7 @@ func NewAsyncImporter(loader Loader, index Index, versions *VersionStore, option
 	importer := &AsyncImporter{
 		loader: loader, index: index, versions: versions, embeddingBatchSize: 32,
 		now: time.Now, jobs: make(map[string]ImportProgress),
+		jobRetention: DefaultImportJobRetention, maxFinishedJobs: DefaultMaxFinishedImportJobs,
 	}
 	if hybrid, ok := index.(*HybridIndex); ok {
 		importer.hybrid = hybrid
@@ -107,6 +132,7 @@ func (i *AsyncImporter) Submit(ctx context.Context, path string) (string, error)
 	id := fmt.Sprintf("job-%d-%d", time.Now().UnixNano(), i.jobSequence.Add(1))
 	now := i.currentTime()
 	i.mu.Lock()
+	i.pruneJobsLocked(now)
 	i.jobs[id] = ImportProgress{
 		ID: id, DocumentID: path, Status: ImportStatusQueued, Stage: ImportStageQueued,
 		CreatedAt: now, UpdatedAt: now,
@@ -341,10 +367,41 @@ func (i *AsyncImporter) currentTime() time.Time {
 	return i.now().UTC()
 }
 
+// pruneJobsLocked drops finished jobs older than the retention window, then
+// the oldest finished jobs beyond maxFinishedJobs. Caller must hold i.mu.
+func (i *AsyncImporter) pruneJobsLocked(now time.Time) {
+	finished := make([]ImportProgress, 0)
+	for id, job := range i.jobs {
+		if job.Status != ImportStatusCompleted && job.Status != ImportStatusFailed {
+			continue
+		}
+		if i.jobRetention > 0 && now.Sub(job.UpdatedAt) > i.jobRetention {
+			delete(i.jobs, id)
+			continue
+		}
+		finished = append(finished, job)
+	}
+	if i.maxFinishedJobs <= 0 || len(finished) <= i.maxFinishedJobs {
+		return
+	}
+	sort.Slice(finished, func(a, b int) bool {
+		if finished[a].UpdatedAt.Equal(finished[b].UpdatedAt) {
+			return finished[a].ID < finished[b].ID
+		}
+		return finished[a].UpdatedAt.Before(finished[b].UpdatedAt)
+	})
+	for _, job := range finished[:len(finished)-i.maxFinishedJobs] {
+		delete(i.jobs, job.ID)
+	}
+}
+
 func (i *AsyncImporter) update(id string, fn func(*ImportProgress)) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	p := i.jobs[id]
+	p, ok := i.jobs[id]
+	if !ok {
+		return
+	}
 	fn(&p)
 	p.UpdatedAt = i.currentTime()
 	i.jobs[id] = p

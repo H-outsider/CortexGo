@@ -8,7 +8,15 @@ import (
 	"github.com/cortexgo/cortexgo/internal/tool"
 )
 
+// MaxSearchToolLimit caps how many results the model can request from
+// SearchTool, so a model-chosen limit cannot force huge context payloads.
+const MaxSearchToolLimit = 20
+
 // SearchTool exposes an Index as a model-callable tool with citation metadata.
+//
+// A metadata filter is only honored by indexes implementing FilteredIndex.
+// For any other index a non-empty filter is rejected rather than ignored,
+// because silently dropping a filter used for scoping would widen the results.
 func SearchTool(index Index) tool.Definition {
 	return tool.Definition{
 		Name:        "knowledge_search",
@@ -29,10 +37,15 @@ func SearchTool(index Index) tool.Definition {
 			if request.Limit <= 0 {
 				request.Limit = 5
 			}
+			if request.Limit > MaxSearchToolLimit {
+				request.Limit = MaxSearchToolLimit
+			}
 			var results []Result
 			var err error
 			if filtered, ok := index.(FilteredIndex); ok {
 				results, err = filtered.SearchWithFilter(ctx, request.Query, request.Limit, request.Metadata)
+			} else if len(request.Metadata) > 0 {
+				return nil, fmt.Errorf("knowledge: metadata filter is not supported by this index")
 			} else {
 				results, err = index.Search(ctx, request.Query, request.Limit)
 			}

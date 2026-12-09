@@ -104,7 +104,7 @@ func TestAsyncImporterWithVersionedLexicalIndexCompletes(t *testing.T) {
 }
 
 func TestAsyncImporterJobIDsAreUnique(t *testing.T) {
-	importer := NewAsyncImporter(staticLoader{Document{ID: "doc", Content: "content"}}, NewInMemoryIndex(), nil)
+	importer := NewAsyncImporter(staticLoader{Document{ID: "doc", Content: "content"}}, NewInMemoryIndex(), nil, WithImportJobRetention(DefaultImportJobRetention, 5000))
 	seen := make(map[string]struct{})
 	for n := 0; n < 2000; n++ {
 		id, err := importer.Submit(context.Background(), "doc.txt")
