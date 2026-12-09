@@ -58,10 +58,11 @@ func (r *RBAC) Allow(t Tenant, permission string) bool {
 
 // SlidingWindowLimiter limits each tenant independently.
 type SlidingWindowLimiter struct {
-	mu     sync.Mutex
-	limit  int
-	window time.Duration
-	hits   map[string][]time.Time
+	mu        sync.Mutex
+	limit     int
+	window    time.Duration
+	hits      map[string][]time.Time
+	lastSweep time.Time
 }
 
 func NewSlidingWindowLimiter(limit int, window time.Duration) *SlidingWindowLimiter {
@@ -78,6 +79,16 @@ func (l *SlidingWindowLimiter) Allow(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cutoff := now.Add(-l.window)
+	if now.Sub(l.lastSweep) >= l.window {
+		// Forget keys idle for a full window so caller-chosen keys (such as
+		// an unauthenticated X-Tenant-ID) cannot grow the map without bound.
+		l.lastSweep = now
+		for k, h := range l.hits {
+			if len(h) == 0 || h[len(h)-1].Before(cutoff) {
+				delete(l.hits, k)
+			}
+		}
+	}
 	old := l.hits[key]
 	i := 0
 	for i < len(old) && old[i].Before(cutoff) {
@@ -92,7 +103,7 @@ func (l *SlidingWindowLimiter) Allow(key string) (bool, time.Duration) {
 }
 
 func HeaderTenantResolver(r *http.Request) (Tenant, bool) {
-	id := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+	id := strings.TrimSpace(r.Header.Get(headerTenantID))
 	if id == "" {
 		return Tenant{}, false
 	}

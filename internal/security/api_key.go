@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,7 +57,7 @@ func NewAPIKeyStore() *APIKeyStore {
 
 func keyHash(key string) string {
 	h := sha256.Sum256([]byte(key))
-	return fmt.Sprintf("%x", h[:])
+	return hex.EncodeToString(h[:])
 }
 
 // Create generates a cryptographically random key. ttl <= 0 creates a key
@@ -117,18 +118,32 @@ func (s *APIKeyStore) Put(key string, identity Identity) {
 }
 
 func (s *APIKeyStore) Authenticate(key string) (Identity, bool) {
+	if key == "" {
+		return Identity{}, false
+	}
 	hash := keyHash(key)
 	now := time.Now().UTC()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	record, ok := s.keys[hash]
+	s.mu.RUnlock()
 	if !ok || !record.RevokedAt.IsZero() || (!record.ExpiresAt.IsZero() && !now.Before(record.ExpiresAt)) {
 		return Identity{}, false
 	}
-	record.LastUsedAt = now
-	s.keys[hash] = record
+	if now.Sub(record.LastUsedAt) >= lastUsedResolution {
+		// Only take the write lock when LastUsedAt is stale, so concurrent
+		// requests with the same key do not serialize on every call.
+		s.mu.Lock()
+		if current, ok := s.keys[hash]; ok && current.RevokedAt.IsZero() {
+			current.LastUsedAt = now
+			s.keys[hash] = current
+		}
+		s.mu.Unlock()
+	}
 	return cloneIdentity(record.Identity), true
 }
+
+// lastUsedResolution bounds how often Authenticate rewrites LastUsedAt.
+const lastUsedResolution = time.Second
 
 // Revoke revokes a key by its secret without retaining the plaintext.
 func (s *APIKeyStore) Revoke(key string) {
