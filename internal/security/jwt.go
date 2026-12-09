@@ -3,11 +3,12 @@ package security
 import (
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,24 @@ type JWTConfig struct {
 type jwtKey struct {
 	Secret   []byte
 	RetireAt time.Time
+	// macs pools keyed HMAC states; hmac.New allocates several buffers and
+	// precomputes the padded key, which dominated per-request verify cost.
+	macs *sync.Pool
+}
+
+func newJWTKey(secret []byte) jwtKey {
+	owned := append([]byte(nil), secret...)
+	return jwtKey{Secret: owned, macs: &sync.Pool{New: func() any { return hmac.New(sha256.New, owned) }}}
+}
+
+// sum appends HMAC-SHA256(input) to dst.
+func (k jwtKey) sum(dst []byte, input string) []byte {
+	mac := k.macs.Get().(hash.Hash)
+	mac.Reset()
+	_, _ = io.WriteString(mac, input)
+	dst = mac.Sum(dst)
+	k.macs.Put(mac)
+	return dst
 }
 
 type JWTVerifier struct {
@@ -45,10 +64,18 @@ func NewJWTVerifier(secret []byte) *JWTVerifier {
 	return NewJWTVerifierWithConfig(secret, JWTConfig{})
 }
 
+// MinHMACKeyBytes is the minimum HS256 key length (RFC 7518 section 3.2
+// requires a key at least as long as the hash output). Shorter keys are
+// accepted by the constructor for compatibility but never verify a token.
+const MinHMACKeyBytes = sha256.Size
+
 func NewJWTVerifierWithConfig(secret []byte, config JWTConfig) *JWTVerifier {
 	config.Audiences = append([]string(nil), config.Audiences...)
+	if config.ClockSkew < 0 {
+		config.ClockSkew = 0
+	}
 	v := &JWTVerifier{keys: make(map[string]jwtKey), config: config}
-	v.keys["default"] = jwtKey{Secret: append([]byte(nil), secret...)}
+	v.keys["default"] = newJWTKey(secret)
 	return v
 }
 
@@ -67,7 +94,7 @@ func (v *JWTVerifier) Rotate(kid string, secret []byte) {
 			}
 		}
 	}
-	v.keys[kid] = jwtKey{Secret: append([]byte(nil), secret...)}
+	v.keys[kid] = newJWTKey(secret)
 }
 
 func (v *JWTVerifier) RevokeKey(kid string) {
@@ -76,17 +103,24 @@ func (v *JWTVerifier) RevokeKey(kid string) {
 	v.mu.Unlock()
 }
 
+var strictBase64 = base64.RawURLEncoding.Strict()
+
 func (v *JWTVerifier) Verify(token string) (Identity, error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
+	headerPart, rest, ok := strings.Cut(token, ".")
+	if !ok {
 		return Identity{}, ErrJWTInvalid
 	}
+	payloadPart, signaturePart, ok := strings.Cut(rest, ".")
+	if !ok || strings.IndexByte(signaturePart, '.') >= 0 {
+		return Identity{}, ErrJWTInvalid
+	}
+	signingInput := token[:len(headerPart)+1+len(payloadPart)]
 	dec := base64.RawURLEncoding
 	var header struct {
 		Alg string `json:"alg"`
 		Kid string `json:"kid"`
 	}
-	headerBytes, err := dec.DecodeString(parts[0])
+	headerBytes, err := dec.DecodeString(headerPart)
 	if err != nil || json.Unmarshal(headerBytes, &header) != nil || header.Alg != "HS256" || header.Kid == "" {
 		return Identity{}, ErrJWTInvalid
 	}
@@ -96,18 +130,24 @@ func (v *JWTVerifier) Verify(token string) (Identity, error) {
 	config := v.config
 	now := v.nowLocked()
 	v.mu.RUnlock()
-	if !ok || len(key.Secret) == 0 || (!key.RetireAt.IsZero() && !now.Before(key.RetireAt)) {
+	if !ok || len(key.Secret) < MinHMACKeyBytes || (!key.RetireAt.IsZero() && !now.Before(key.RetireAt)) {
 		return Identity{}, ErrJWTSigningKey
 	}
-	mac := hmac.New(sha256.New, key.Secret)
-	_, _ = mac.Write([]byte(parts[0] + "." + parts[1]))
-	signature, err := dec.DecodeString(parts[2])
-	if err != nil || subtle.ConstantTimeCompare(mac.Sum(nil), signature) != 1 {
+	var signature, expected [sha256.Size]byte
+	if dec.DecodedLen(len(signaturePart)) != sha256.Size {
+		return Identity{}, ErrJWTInvalid
+	}
+	// Strict decoding rejects non-zero trailing bits, so each signature has
+	// exactly one valid encoding and tokens are not malleable.
+	if n, err := strictBase64.Decode(signature[:], []byte(signaturePart)); err != nil || n != sha256.Size {
+		return Identity{}, ErrJWTInvalid
+	}
+	if !hmac.Equal(key.sum(expected[:0], signingInput), signature[:]) {
 		return Identity{}, ErrJWTInvalid
 	}
 
 	var claims jwtClaims
-	claimsBytes, err := dec.DecodeString(parts[1])
+	claimsBytes, err := dec.DecodeString(payloadPart)
 	if err != nil || json.Unmarshal(claimsBytes, &claims) != nil {
 		return Identity{}, ErrJWTInvalid
 	}
@@ -153,8 +193,11 @@ type jwtClaims struct {
 type audienceClaim []string
 
 func (a *audienceClaim) UnmarshalJSON(data []byte) error {
-	var single string
-	if err := json.Unmarshal(data, &single); err == nil {
+	if len(data) > 0 && data[0] == '"' {
+		var single string
+		if err := json.Unmarshal(data, &single); err != nil {
+			return fmt.Errorf("invalid JWT audience: %w", err)
+		}
 		*a = []string{single}
 		return nil
 	}

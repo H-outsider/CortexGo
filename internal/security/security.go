@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Identity struct {
@@ -32,15 +33,15 @@ func (p *PermissionStore) Grant(role, resource, action string) {
 	}
 	p.Roles[role][resource+":"+action] = struct{}{}
 }
+
+// Allow reports whether any of the identity's own roles grants the permission.
+// Permissions granted to a role apply only to identities holding that role.
 func (p *PermissionStore) Allow(id Identity, resource, action string) bool {
+	permission := resource + ":" + action
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	_, ok := p.Roles["admin"][resource+":"+action]
-	if ok {
-		return true
-	}
 	for _, r := range id.Roles {
-		if _, ok := p.Roles[r][resource+":"+action]; ok {
+		if _, ok := p.Roles[r][permission]; ok {
 			return true
 		}
 	}
@@ -50,10 +51,22 @@ func (p *PermissionStore) Allow(id Identity, resource, action string) bool {
 var secretPattern = regexp.MustCompile(`(?i)(api[_-]?key|authorization|password|secret|token)(\s*[:=]\s*)[^,\s]+`)
 
 func Redact(s string) string { return secretPattern.ReplaceAllString(s, "$1$2[REDACTED]") }
+
+// MaxPromptBytes is the maximum prompt length kept by SanitizePrompt.
+const MaxPromptBytes = 100000
+
+// SanitizePrompt removes NUL bytes and truncates to MaxPromptBytes without
+// splitting a multi-byte UTF-8 sequence.
 func SanitizePrompt(s string) string {
-	s = strings.ReplaceAll(s, "\x00", "")
-	if len(s) > 100000 {
-		s = s[:100000]
+	if strings.IndexByte(s, 0) >= 0 {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
+	if len(s) > MaxPromptBytes {
+		cut := MaxPromptBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
 	}
 	return s
 }
