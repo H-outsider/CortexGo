@@ -53,6 +53,11 @@ func (l *LocalSessionLocker) Acquire(ctx context.Context, key string) (func(), e
 	if key == "" {
 		return func() {}, nil
 	}
+	// select picks randomly among ready cases, so without this check a free
+	// lock would sometimes be granted to an already-canceled caller.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	l.mu.Lock()
 	entry := l.locks[key]
