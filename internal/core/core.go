@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/cortexgo/cortexgo/internal/tool"
@@ -55,11 +56,25 @@ func (t DefinitionTool) Execute(ctx context.Context, input json.RawMessage) (jso
 	return t.Definition.Handler(ctx, input)
 }
 
-type MemoryEventSink struct{ Events []Event }
+// MemoryEventSink stores published events in memory. Publish is safe for
+// concurrent use; read concurrently published events through Snapshot.
+type MemoryEventSink struct {
+	mu     sync.Mutex
+	Events []Event
+}
 
 func (s *MemoryEventSink) Publish(_ context.Context, event Event) error {
+	s.mu.Lock()
 	s.Events = append(s.Events, event)
+	s.mu.Unlock()
 	return nil
+}
+
+// Snapshot returns a copy of the events published so far.
+func (s *MemoryEventSink) Snapshot() []Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Event(nil), s.Events...)
 }
 
 type ChannelEventSink struct{ Events chan Event }
