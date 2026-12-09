@@ -95,8 +95,11 @@ func (q *Queue) Start(ctx context.Context) {
 	}
 	if done := ctx.Done(); done != nil {
 		go func() {
-			<-done
-			_ = q.Shutdown(context.Background())
+			select {
+			case <-done:
+				_ = q.Shutdown(context.Background())
+			case <-q.stopCh:
+			}
 		}()
 	}
 }
@@ -279,10 +282,16 @@ func (q *Queue) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+// set stores r unless a newer submission with the same ID already owns the
+// record, so an older overlapping run cannot overwrite a newer run's state.
 func (q *Queue) set(r Record) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.records[recordKey(r.TenantID, r.ID)] = r
+	key := recordKey(r.TenantID, r.ID)
+	if current, ok := q.records[key]; ok && current.token > r.token {
+		return
+	}
+	q.records[key] = r
 }
 func (q *Queue) Get(id string) (Record, bool) {
 	return q.GetContext(context.Background(), id)
@@ -296,8 +305,12 @@ func (q *Queue) GetContext(ctx context.Context, id string) (Record, bool) {
 	return r, ok
 }
 
+// recordKey matches tenant.ScopeID without allocating a context per lookup.
 func recordKey(tenantID, id string) string {
-	return tenant.ScopeID(tenant.WithID(context.Background(), tenantID), id)
+	if tenantID == "" {
+		return id
+	}
+	return tenantID + "\x00" + id
 }
 
 type Cron struct {

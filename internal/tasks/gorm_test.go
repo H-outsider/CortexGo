@@ -176,7 +176,7 @@ func expireNextAttempt(t *testing.T, store *GORMStore, id string) {
 	}
 }
 
-func newTestGORMStore(t *testing.T) *GORMStore {
+func newTestGORMStore(t testing.TB) *GORMStore {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "tasks.db")
 	dsn := "file:" + path + "?_busy_timeout=10000&_journal_mode=WAL&_txlock=immediate"

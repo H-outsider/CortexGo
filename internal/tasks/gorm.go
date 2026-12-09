@@ -57,10 +57,25 @@ func (s *GORMStore) Enqueue(ctx context.Context, task PersistentTask) error {
 	if task.Status == "" {
 		task.Status = Queued
 	}
+	ctxTenant := tenant.ID(ctx)
 	if task.TenantID == "" {
-		task.TenantID = tenant.ID(ctx)
+		task.TenantID = ctxTenant
+	} else if ctxTenant != "" && task.TenantID != ctxTenant {
+		return fmt.Errorf("tasks: task tenant %q does not match request tenant %q", task.TenantID, ctxTenant)
 	}
+	// Timestamps are compared in SQL; store them in one zone so text-based
+	// comparisons (SQLite) agree with chronological order.
+	task.NextAttemptAt = utcPtr(task.NextAttemptAt)
+	task.LockedUntil = utcPtr(task.LockedUntil)
 	return s.DB.WithContext(ctx).Create(&task).Error
+}
+
+func utcPtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	utc := t.UTC()
+	return &utc
 }
 func (s *GORMStore) Get(ctx context.Context, id string) (PersistentTask, error) {
 	var t PersistentTask
@@ -76,8 +91,10 @@ func (s *GORMStore) Claim(ctx context.Context, worker string, lease time.Duratio
 		return PersistentTask{}, err
 	}
 	ctx = normalizeTaskContext(ctx)
-	for attempt := 0; attempt < maxClaimAttempts; attempt++ {
+	policy := s.RetryPolicy.normalized()
+	for attempt := 0; attempt < maxClaimAttempts; {
 		var claimed PersistentTask
+		var exhausted *PersistentTask
 		err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			now := time.Now().UTC()
 			var candidate PersistentTask
@@ -87,6 +104,31 @@ func (s *GORMStore) Claim(ctx context.Context, worker string, lease time.Duratio
 			}
 			if err := query.Order("created_at ASC").First(&candidate).Error; err != nil {
 				return err
+			}
+
+			if candidate.Status == Running && candidate.Attempts >= policy.MaxAttempts {
+				// Every allowed execution started and none reported back before
+				// its lease expired (e.g. the task crashes its worker). Stop
+				// re-running it.
+				lastError := fmt.Sprintf("lease_expired: task lease expired after %d attempts", candidate.Attempts)
+				result := claimableQuery(tx.Model(&PersistentTask{}), now).
+					Where("id = ?", candidate.ID).
+					Updates(map[string]any{
+						"status":          DeadLetter,
+						"locked_by":       "",
+						"locked_until":    nil,
+						"next_attempt_at": nil,
+						"last_error":      lastError,
+					})
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected != 1 {
+					return ErrTaskClaimContended
+				}
+				candidate.LastError = lastError
+				exhausted = &candidate
+				return nil
 			}
 
 			expires := now.Add(lease)
@@ -115,10 +157,19 @@ func (s *GORMStore) Claim(ctx context.Context, worker string, lease time.Duratio
 			claimed = candidate
 			return nil
 		})
+		if err == nil && exhausted != nil {
+			// The candidate was dead-lettered, not lost to a race; look for
+			// another task without spending a contention attempt.
+			if s.ErrorLogger != nil {
+				s.ErrorLogger(exhausted.ID, fmt.Errorf("%w: %s", ErrTaskLeaseLost, exhausted.LastError))
+			}
+			continue
+		}
 		if err == nil {
 			return claimed, nil
 		}
 		if errors.Is(err, ErrTaskClaimContended) {
+			attempt++
 			continue
 		}
 		return PersistentTask{}, err
