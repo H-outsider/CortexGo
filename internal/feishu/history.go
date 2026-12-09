@@ -44,11 +44,28 @@ func (h *GroupHistory) Record(chatID string, entries ...HistoryEntry) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	chat := append(h.chats[chatID], entries...)
+	chat := h.chats[chatID]
+	for _, entry := range entries {
+		// History hydrated from the API can overlap with live events; an
+		// entry with a known message ID is stored only once.
+		if entry.ID != "" && containsEntryID(chat, entry.ID) {
+			continue
+		}
+		chat = append(chat, entry)
+	}
 	if overflow := len(chat) - h.limit; overflow > 0 {
 		chat = chat[overflow:]
 	}
 	h.chats[chatID] = chat
+}
+
+func containsEntryID(entries []HistoryEntry, id string) bool {
+	for _, entry := range entries {
+		if entry.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *GroupHistory) Recent(chatID string) []HistoryEntry {
