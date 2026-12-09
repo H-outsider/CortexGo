@@ -3,10 +3,14 @@ package observability
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cortexgo/cortexgo/internal/core"
@@ -19,13 +23,16 @@ type Sink interface {
 }
 type MultiSink []Sink
 
+// Publish delivers e to every sink. A failing sink does not prevent delivery
+// to the others; all failures are returned joined.
 func (m MultiSink) Publish(ctx context.Context, e core.Event) error {
+	var errs []error
 	for _, s := range m {
 		if err := s.Publish(ctx, e); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 func (m MultiSink) RecordModel(ctx context.Context, e telemetry.ModelEvent) {
 	for _, s := range m {
@@ -56,8 +63,21 @@ func (l *Langfuse) RecordModel(ctx context.Context, e telemetry.ModelEvent) {
 	if e.Err != nil {
 		body["statusMessage"] = e.Err.Error()
 	}
-	_ = l.send(ctx, ingestionEvent{ID: fmt.Sprintf("generation-%d", e.StartedAt.UnixNano()), Type: "generation-create", Timestamp: e.StartedAt, Body: body})
+	_ = l.send(ctx, ingestionEvent{ID: generationID(e.StartedAt), Type: "generation-create", Timestamp: e.StartedAt, Body: body})
 }
+
+// generationID derives a unique ingestion ID. The start time alone collides
+// when two model calls begin in the same clock tick.
+func generationID(started time.Time) string {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Sprintf("generation-%d-%d", started.UnixNano(), generationSeq.Add(1))
+	}
+	return fmt.Sprintf("generation-%d-%s", started.UnixNano(), hex.EncodeToString(suffix[:]))
+}
+
+var generationSeq atomic.Uint64
+
 func (l *Langfuse) send(ctx context.Context, event ingestionEvent) error {
 	if l.BaseURL == "" || l.PublicKey == "" || l.SecretKey == "" {
 		return fmt.Errorf("observability: langfuse configuration is incomplete")

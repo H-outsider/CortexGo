@@ -65,8 +65,23 @@ type Bot struct {
 	// HistorySource hydrates History when the bot has just started and has no
 	// in-memory messages for a group yet.
 	HistorySource GroupHistorySource
-	seenMu        sync.Mutex
-	seenMessages  map[string]struct{}
+
+	seenMu       sync.Mutex
+	seenMessages map[string]struct{}
+	seenOrder    []string // FIFO ring of seenMessages keys
+	seenNext     int
+
+	chatMu    sync.Mutex
+	chatLocks map[string]*chatLock
+}
+
+// maxSeenMessages bounds the duplicate-delivery guard. Feishu redelivers an
+// event within minutes, so remembering the most recent IDs is sufficient.
+const maxSeenMessages = 4096
+
+type chatLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // Handle processes one Feishu message event and sends its response.
@@ -83,6 +98,10 @@ func (b *Bot) Handle(ctx context.Context, message Message) error {
 		// running. A message must produce at most one response.
 		return nil
 	}
+	// The SDK dispatches events concurrently. Messages of one chat share an
+	// agent session and a history transcript, so handle them one at a time.
+	unlock := b.lockChat(message.ChatID)
+	defer unlock()
 	private := strings.EqualFold(strings.TrimSpace(message.ChatType), "p2p")
 
 	if message.Type != "text" {
@@ -105,9 +124,9 @@ func (b *Bot) Handle(ctx context.Context, message Message) error {
 		// may reach the agent or produce a reply.
 		mentioned := botMentionedInContent(message.Content, message.Mentions, defaultBotName)
 		prior := b.History.Recent(message.ChatID)
-		if len(prior) == 0 && b.HistorySource != nil {
+		if len(prior) == 0 && b.History != nil && b.HistorySource != nil {
 			limit := defaultGroupHistoryLimit
-			if b.History != nil && b.History.limit > 0 {
+			if b.History.limit > 0 {
 				limit = b.History.limit
 			}
 			if loaded, err := b.HistorySource.LoadGroupHistory(ctx, message.ChatID, limit); err == nil {
@@ -124,6 +143,7 @@ func (b *Bot) Handle(ctx context.Context, message Message) error {
 		b.History.LearnNames(message.Mentions)
 		if text != "" {
 			b.History.Record(message.ChatID, HistoryEntry{
+				ID:         message.ID,
 				SenderID:   message.SenderID,
 				SenderName: message.SenderName,
 				Text:       text,
@@ -161,35 +181,52 @@ func (b *Bot) claimMessage(messageID string) bool {
 	b.seenMu.Lock()
 	defer b.seenMu.Unlock()
 	if b.seenMessages == nil {
-		b.seenMessages = make(map[string]struct{})
+		b.seenMessages = make(map[string]struct{}, maxSeenMessages)
+		b.seenOrder = make([]string, 0, maxSeenMessages)
 	}
 	if _, exists := b.seenMessages[messageID]; exists {
 		return false
 	}
-	// Keep memory bounded over a long-running connection. This is only a
-	// duplicate-delivery guard, so evicting an arbitrary old key is sufficient.
-	if len(b.seenMessages) >= 4096 {
-		for key := range b.seenMessages {
-			delete(b.seenMessages, key)
-			break
-		}
+	// Keep memory bounded over a long-running connection by forgetting the
+	// oldest ID. Evicting an arbitrary key could drop a message that is still
+	// inside Feishu's redelivery window.
+	if len(b.seenOrder) < maxSeenMessages {
+		b.seenOrder = append(b.seenOrder, messageID)
+	} else {
+		delete(b.seenMessages, b.seenOrder[b.seenNext])
+		b.seenOrder[b.seenNext] = messageID
+		b.seenNext = (b.seenNext + 1) % maxSeenMessages
 	}
 	b.seenMessages[messageID] = struct{}{}
 	return true
 }
 
-func isBotMentioned(mentions []Mention) bool {
-	return isNamedBotMentioned(mentions, defaultBotName)
-}
-
-func isNamedBotMentioned(mentions []Mention, expectedName string) bool {
-	for _, mention := range mentions {
-		if strings.EqualFold(strings.TrimSpace(mention.Type), "bot") &&
-			strings.EqualFold(strings.TrimSpace(mention.Name), strings.TrimSpace(expectedName)) {
-			return true
-		}
+// lockChat serializes work for one chat and returns the matching unlock. The
+// lock entry is removed once no handler holds or waits for it, so the map only
+// contains chats with in-flight messages.
+func (b *Bot) lockChat(chatID string) func() {
+	b.chatMu.Lock()
+	if b.chatLocks == nil {
+		b.chatLocks = make(map[string]*chatLock)
 	}
-	return false
+	lock := b.chatLocks[chatID]
+	if lock == nil {
+		lock = &chatLock{}
+		b.chatLocks[chatID] = lock
+	}
+	lock.refs++
+	b.chatMu.Unlock()
+
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		b.chatMu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(b.chatLocks, chatID)
+		}
+		b.chatMu.Unlock()
+	}
 }
 
 // botMentionedInContent requires both Feishu's mention metadata and the

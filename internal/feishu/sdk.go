@@ -170,29 +170,7 @@ func StartLongConnection(ctx context.Context, appID, appSecret string, chatAgent
 	bot := &Bot{Agent: chatAgent, Sender: SDKSender{Client: client}, History: NewGroupHistory(defaultGroupHistoryLimit), HistorySource: SDKHistorySource{Client: client, Logger: logger}}
 	eventHandler := dispatcher.NewEventDispatcher("", "").
 		OnP2MessageReceiveV1(func(eventCtx context.Context, event *larkim.P2MessageReceiveV1) error {
-			if event == nil || event.Event == nil || event.Event.Message == nil {
-				return fmt.Errorf("feishu: received an empty message event")
-			}
-			message := event.Event.Message
-			if message.MessageId == nil || message.ChatId == nil || message.ChatType == nil || message.MessageType == nil || message.Content == nil {
-				return fmt.Errorf("feishu: received an incomplete message event")
-			}
-			mentions := sdkMentions(message.Mentions)
-			logger.Printf("Feishu message received: id=%s chat_id=%s chat_type=%s message_type=%s mentions=%d bot_mention=%t", *message.MessageId, *message.ChatId, *message.ChatType, *message.MessageType, len(mentions), botMentionedInContent(*message.Content, mentions, defaultBotName))
-			senderID := sdkSender(event.Event.Sender)
-			err := bot.Handle(eventCtx, Message{
-				ID:       *message.MessageId,
-				ChatID:   *message.ChatId,
-				ChatType: *message.ChatType,
-				Type:     *message.MessageType,
-				Content:  *message.Content,
-				Mentions: mentions,
-				SenderID: senderID,
-			})
-			if err != nil {
-				logger.Printf("feishu message %s failed: %v", *message.MessageId, err)
-			}
-			return err
+			return bot.handleSDKEvent(eventCtx, event, logger)
 		})
 
 	wsClient := larkws.NewClient(appID, appSecret,
@@ -201,6 +179,33 @@ func StartLongConnection(ctx context.Context, appID, appSecret string, chatAgent
 	)
 	logger.Printf("Feishu bot long connection starting")
 	return wsClient.Start(ctx)
+}
+
+// handleSDKEvent converts an im.message.receive_v1 event and handles it. Only
+// metadata is logged, never message contents.
+func (b *Bot) handleSDKEvent(ctx context.Context, event *larkim.P2MessageReceiveV1, logger *log.Logger) error {
+	if event == nil || event.Event == nil || event.Event.Message == nil {
+		return fmt.Errorf("feishu: received an empty message event")
+	}
+	message := event.Event.Message
+	if message.MessageId == nil || message.ChatId == nil || message.ChatType == nil || message.MessageType == nil || message.Content == nil {
+		return fmt.Errorf("feishu: received an incomplete message event")
+	}
+	mentions := sdkMentions(message.Mentions)
+	logger.Printf("Feishu message received: id=%s chat_id=%s chat_type=%s message_type=%s mentions=%d bot_mention=%t", *message.MessageId, *message.ChatId, *message.ChatType, *message.MessageType, len(mentions), botMentionedInContent(*message.Content, mentions, defaultBotName))
+	err := b.Handle(ctx, Message{
+		ID:       *message.MessageId,
+		ChatID:   *message.ChatId,
+		ChatType: *message.ChatType,
+		Type:     *message.MessageType,
+		Content:  *message.Content,
+		Mentions: mentions,
+		SenderID: sdkSender(event.Event.Sender),
+	})
+	if err != nil {
+		logger.Printf("feishu message %s failed: %v", *message.MessageId, err)
+	}
+	return err
 }
 
 func sdkSender(sender *larkim.EventSender) string {
