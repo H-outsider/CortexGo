@@ -45,11 +45,19 @@ func LoadFile(path string) error {
 	lineNumber := 0
 	for scanner.Scan() {
 		lineNumber++
-		line := strings.TrimSpace(scanner.Text())
+		text := scanner.Text()
+		if lineNumber == 1 {
+			// Editors on Windows commonly prefix UTF-8 files with a BOM,
+			// which would otherwise become part of the first key.
+			text = strings.TrimPrefix(text, "\uFEFF")
+		}
+		line := strings.TrimSpace(text)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		line = strings.TrimPrefix(line, "export ")
+		if rest, ok := strings.CutPrefix(line, "export"); ok && rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
+			line = strings.TrimSpace(rest)
+		}
 		key, value, found := strings.Cut(line, "=")
 		if !found {
 			return fmt.Errorf("dotenv: %s:%d: expected KEY=value", path, lineNumber)
@@ -71,14 +79,20 @@ func LoadFile(path string) error {
 	return nil
 }
 
+// parseValue unquotes a value and strips an inline comment. A quoted value
+// ends at its closing quote, so "a # b" # note yields `a # b`. In unquoted
+// values a comment starts at a '#' preceded by whitespace; an unterminated
+// quote is kept literally.
 func parseValue(value string) string {
-	if len(value) >= 2 {
-		if (value[0] == '"' && value[len(value)-1] == '"') || (value[0] == '\'' && value[len(value)-1] == '\'') {
-			return value[1 : len(value)-1]
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') {
+		if end := strings.IndexByte(value[1:], value[0]); end >= 0 {
+			return value[1 : end+1]
 		}
 	}
-	if index := strings.Index(value, " #"); index >= 0 {
-		return strings.TrimSpace(value[:index])
+	for i := 1; i < len(value); i++ {
+		if value[i] == '#' && (value[i-1] == ' ' || value[i-1] == '\t') {
+			return strings.TrimSpace(value[:i])
+		}
 	}
 	return value
 }
