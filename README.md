@@ -8,6 +8,7 @@
 
 [![CI](https://github.com/H-outsider/CortexGo/actions/workflows/ci.yml/badge.svg)](https://github.com/H-outsider/CortexGo/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.24+-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-437%20passing-brightgreen)](#-质量)
 [![Race Detector](https://img.shields.io/badge/go%20test%20--race-clean-brightgreen)](#-质量)
 [![GitHub Stars](https://img.shields.io/github/stars/H-outsider/CortexGo?style=social)](https://github.com/H-outsider/CortexGo/stargazers)
@@ -344,6 +345,10 @@ Go 基础 → Provider → Agent → Tool → RAG / Knowledge → Memory → 企
 如果 CortexGo 对你有帮助，**点一个 Star** 是对作者最大的鼓励 🙏
 
 [![Star History Chart](https://api.star-history.com/svg?repos=H-outsider/CortexGo&type=Date)](https://star-history.com/#H-outsider/CortexGo&Date)
+
+## 📄 许可证
+
+本项目基于 [MIT License](LICENSE) 开源，可自由用于个人和商业项目。
 
 ---
 
