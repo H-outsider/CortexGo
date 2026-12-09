@@ -234,12 +234,24 @@ func (i *FileVectorIndex) RemoveDocument(ctx context.Context, documentID string)
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	scopedID := tenant.ScopeID(ctx, documentID)
+	removed := make(map[string]vectorEntry)
 	for id, entry := range i.entries {
-		if entry.chunk.DocumentID == tenant.ScopeID(ctx, documentID) {
+		if entry.chunk.DocumentID == scopedID {
+			removed[id] = entry
 			delete(i.entries, id)
 		}
 	}
-	return i.persistLocked()
+	if len(removed) == 0 {
+		return nil
+	}
+	if err := i.persistLocked(); err != nil {
+		for id, entry := range removed {
+			i.entries[id] = entry
+		}
+		return err
+	}
+	return nil
 }
 
 func (i *FileVectorIndex) Chunks() []Chunk {

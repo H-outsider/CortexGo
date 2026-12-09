@@ -484,7 +484,7 @@ func loadXLSXContext(ctx context.Context, path string, policy DocumentSecurityPo
 			names = append(names, f.Name)
 		}
 	}
-	sort.Strings(names)
+	sortNumberedEntries(names, "xl/worksheets/sheet", ".xml")
 	var out []string
 	for _, n := range names {
 		if err := contextError(ctx); err != nil {
@@ -540,7 +540,7 @@ func loadPPTXContext(ctx context.Context, path string, policy DocumentSecurityPo
 			n = append(n, f.Name)
 		}
 	}
-	sort.Strings(n)
+	sortNumberedEntries(n, "ppt/slides/slide", ".xml")
 	var out []string
 	for _, x := range n {
 		if err := contextError(ctx); err != nil {
@@ -557,6 +557,26 @@ func loadPPTXContext(ctx context.Context, path string, policy DocumentSecurityPo
 		out = append(out, strings.Join(v, " "))
 	}
 	return strings.Join(out, "\n"), nil
+}
+
+// sortNumberedEntries orders archive entries such as slide2.xml before
+// slide10.xml. Plain lexical order would put slide10 first and scramble the
+// reading order of decks and workbooks with ten or more parts.
+func sortNumberedEntries(names []string, prefix, suffix string) {
+	number := func(name string) int {
+		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix))
+		if err != nil {
+			return -1
+		}
+		return n
+	}
+	sort.SliceStable(names, func(i, j int) bool {
+		left, right := number(names[i]), number(names[j])
+		if left != right {
+			return left < right
+		}
+		return names[i] < names[j]
+	})
 }
 
 var htmlTagPattern = regexp.MustCompile(`(?s)<[^>]*>`)

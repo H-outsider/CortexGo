@@ -323,8 +323,11 @@ func newHybridIndex(embedder EmbeddingModel, vector VectorIndex, alpha float64, 
 	}, nil
 }
 
+// Add replaces document in both indexes. The document is split and embedded
+// before the previous version is removed, so an invalid document or an
+// embedding failure leaves the existing content searchable.
 func (i *HybridIndex) Add(ctx context.Context, document Document) error {
-	if err := i.RemoveDocument(ctx, document.ID); err != nil {
+	if err := contextError(ctx); err != nil {
 		return err
 	}
 	chunks, err := SplitDocument(document, ChunkOptions{})
@@ -339,10 +342,13 @@ func (i *HybridIndex) Add(ctx context.Context, document Document) error {
 	if err != nil {
 		return fmt.Errorf("knowledge: embed document %q: %w", document.ID, err)
 	}
+	if err := i.RemoveDocument(ctx, document.ID); err != nil {
+		return err
+	}
 	if err := i.vector.Upsert(ctx, chunks, vectors); err != nil {
 		return err
 	}
-	return i.lexical.Add(ctx, document)
+	return i.lexical.UpsertChunks(ctx, chunks)
 }
 
 func (i *HybridIndex) RemoveDocument(ctx context.Context, documentID string) error {
@@ -399,8 +405,11 @@ func (i *HybridIndex) SearchWithFilter(ctx context.Context, query string, limit 
 		combined.LexicalScore = result.Score
 		resultsByID[result.Chunk.ID] = combined
 	}
+	tenantID := tenant.ID(ctx)
 	for _, result := range vector {
-		if !matchesMetadata(result.Chunk.Metadata, filter) {
+		// Vector stores are pluggable; never merge a row owned by another
+		// tenant even if a store implementation fails to isolate it.
+		if result.Chunk.TenantID != tenantID || !matchesMetadata(result.Chunk.Metadata, filter) {
 			continue
 		}
 		combined := resultsByID[result.Chunk.ID]

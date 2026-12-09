@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cortexgo/cortexgo/internal/tenant"
@@ -396,6 +397,7 @@ type AsyncImporter struct {
 	chunkOptions       ChunkOptions
 	embeddingBatchSize int
 	now                func() time.Time
+	jobSequence        atomic.Uint64
 	mu                 sync.RWMutex
 	jobs               map[string]ImportProgress
 }
@@ -434,7 +436,9 @@ func (i *AsyncImporter) Submit(ctx context.Context, path string) (string, error)
 	if err := contextError(ctx); err != nil {
 		return "", err
 	}
-	id := fmt.Sprintf("job-%d", time.Now().UnixNano())
+	// The sequence keeps IDs unique when the wall clock has coarse
+	// resolution and several jobs are submitted within one tick.
+	id := fmt.Sprintf("job-%d-%d", time.Now().UnixNano(), i.jobSequence.Add(1))
 	now := i.currentTime()
 	i.mu.Lock()
 	i.jobs[id] = ImportProgress{
@@ -511,12 +515,7 @@ func (i *AsyncImporter) run(ctx context.Context, id, path string) {
 	if i.hybrid != nil {
 		err = i.indexHybridChunks(ctx, document, chunks, vectors)
 	} else {
-		if remover, ok := i.index.(DocumentRemover); ok {
-			err = remover.RemoveDocument(ctx, document.ID)
-		}
-		if err == nil {
-			err = i.index.Add(ctx, document)
-		}
+		err = i.replaceIndexedDocument(ctx, document)
 	}
 	if err != nil {
 		if i.hybrid == nil {
@@ -555,18 +554,36 @@ func (i *AsyncImporter) run(ctx context.Context, id, path string) {
 	})
 }
 
+// searchIndex returns the index that holds searchable chunks. When the
+// importer wraps a VersionedIndex, run already holds the wrapper's mutex and
+// owns the version catalog itself, so it must write to the inner index:
+// calling back into VersionedIndex would self-deadlock.
+func (i *AsyncImporter) searchIndex() Index {
+	if i.versioned != nil {
+		return i.versioned.index
+	}
+	return i.index
+}
+
+func (i *AsyncImporter) replaceIndexedDocument(ctx context.Context, document Document) error {
+	if err := i.removeIndexedDocument(ctx, document.ID); err != nil {
+		return err
+	}
+	return i.searchIndex().Add(ctx, document)
+}
+
 func (i *AsyncImporter) restoreIndexedDocument(ctx context.Context, document Document) error {
 	if i.hybrid != nil {
 		return i.hybrid.Add(ctx, document)
 	}
-	return i.index.Add(ctx, document)
+	return i.replaceIndexedDocument(ctx, document)
 }
 
 func (i *AsyncImporter) removeIndexedDocument(ctx context.Context, documentID string) error {
 	if i.hybrid != nil {
 		return i.hybrid.RemoveDocument(ctx, documentID)
 	}
-	if remover, ok := i.index.(DocumentRemover); ok {
+	if remover, ok := i.searchIndex().(DocumentRemover); ok {
 		return remover.RemoveDocument(ctx, documentID)
 	}
 	return nil

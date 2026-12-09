@@ -109,14 +109,23 @@ func SplitDocument(document Document, options ChunkOptions) ([]Chunk, error) {
 			if end == len(runes) {
 				break
 			}
-			start = end - overlap
+			// A sentence boundary can shorten the window below the overlap;
+			// drop the overlap then so the next window always moves forward.
+			next := end - overlap
+			if next <= start {
+				next = end
+			}
+			start = next
 		}
 	}
 	return chunks, nil
 }
 
+// findBoundary returns the last whitespace or sentence-ending position in
+// text[start:end], ignoring the first quarter of the window so chunks never
+// become too short.
 func findBoundary(text []rune, start, end int) int {
-	for i := end; i > start+end/4; i-- {
+	for i := end; i > start+(end-start)/4; i-- {
 		if unicode.IsSpace(text[i-1]) || strings.ContainsRune("。！？.!?", text[i-1]) {
 			return i
 		}
